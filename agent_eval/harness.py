@@ -527,6 +527,8 @@ class EvalReport:
     env: str = "local"          # 生产 / 预发 / 本地：不同环境的结果不可比
     dataset: str = ""           # 本次跑的数据集标签（空 = 全量）
     ts: str = ""                # 跑批时间戳
+    review_feedback: list[dict] = field(default_factory=list)  # 人工 finding 标签
+    review_history: dict = field(default_factory=dict)         # 多轮审查收敛摘要
 
     @property
     def total(self) -> int:
@@ -633,6 +635,11 @@ class EvalReport:
                     stats["judged"] += 1
         return stats
 
+    def reviewer_metrics(self) -> dict:
+        """Reviewer 质量指标；没有人工标签时比例保持 None。"""
+        from reviewer_metrics import reviewer_quality
+        return reviewer_quality(self.review_feedback, self.review_history)
+
     def review_cases(self) -> list[CaseOutcome]:
         """judge 转人工的用例（不硬判，但审计必须看得见）。
 
@@ -687,6 +694,12 @@ class EvalReport:
         if flaky:
             lines.append(f"⚠ 非确定性用例 {len(flaky)} 条: "
                          f"{[o.case.case_id for o in flaky]}")
+        if self.review_feedback or self.review_history:
+            from reviewer_metrics import format_reviewer_quality
+            lines.append(format_reviewer_quality(self.reviewer_metrics()))
+            if self.review_history:
+                lines.append(f"审查收敛: {self.review_history.get('total_cycles', 0)} 轮 ｜ "
+                             f"最终动作 {self.review_history.get('final_action', 'not_started')}")
         sem = self.semantic_stats()
         if any(o.case.judge_criteria for o in self.outcomes):
             lines.append(f"P2 语义判分: 实判 {sem['judged']} / 失败 {sem['failed']} / "
@@ -1043,6 +1056,9 @@ def report_to_dict(report: EvalReport, gate_ok: bool | None = None,
         "perf": report.perf_summary(),
         "text_report": report.text(),
         "semantic_stats": report.semantic_stats(),
+        "reviewer_metrics": report.reviewer_metrics(),
+        "review_convergence": report.review_history,
+        "review_feedback": report.review_feedback,
         "review_total": len(report.review_queue()),
         "review_queue": [o.case.case_id for o in report.review_queue()],
         "review_cases": [o.case.case_id for o in report.review_cases()],

@@ -16,3 +16,10 @@ from report import (build_ledger, render_coverage_html,                   # noqa
 from review import (ReviewSignoff, SignoffSet,                            # noqa: F401
                     build_review_queue, export_review_queue, load_signoffs,
                     review_fingerprint, review_reasons, review_stats)
+from convergence import (ReviewPolicy, ReviewCycleTracker,                # noqa: F401
+                         finding_fingerprint, collect_findings,
+                         changed_findings, summarize_review_history)
+from reviewer_metrics import (load_review_feedback, reviewer_quality,       # noqa: F401
+                              format_reviewer_quality)
+from incidents import (Incident, load_incidents, save_incidents,           # noqa: F401
+                       export_incident_evalset, replay_incidents)

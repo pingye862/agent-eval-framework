@@ -279,6 +279,32 @@ API 层为 `gate_decision(report, strict_review=True, signoffs=...)`；
 对照，生产门禁不应关闭。Web 控制台通过 `signoffs_path` 或环境变量
 `AGENT_EVAL_SIGNOFFS` 指定签核文件，并在返回里附带完整 `review_queue`。
 
+### 审查收敛与 reviewer 自评
+
+自动判分不是越多越好：重复 finding、无限复核循环和误报都会增加成本。框架提供三条独立能力：
+
+- **收敛**：同一 finding 默认只报告一次；最多 3 轮，超限动作变为 `root_cause_review`，要求复核用例、Prompt、工具或整体方案，而不是继续局部打补丁。
+- **指标**：有人工标签时计算精确率、漏报率、重复报告率、平均修复轮次和人工处置分布；没有标签时返回 `null`，不把“未统计”伪装成 0。
+- **事故集**：独立于普通评估集，记录 `incident_id / root_cause / missed_by / expected_layer / fixed_at`，每次修改 judge、Prompt、模型或断言后全量回放。
+
+```bash
+python3 run_eval.py --review-feedback feedback.json \
+  --review-history history.json --max-review-cycles 3
+
+python3 run_eval.py --replay-incidents incidents.json \
+  --incident-report incident-result.json
+
+# 需要接入普通 CI 时，导出为回归评估集（拒绝覆盖已有文件）
+python3 run_eval.py --replay-incidents incidents.json \
+  --export-incident-evalset incidents.regression.json
+```
+
+人工反馈每条是一个 finding 的核验结果，`ground_truth` 取
+`true_positive / false_positive / missed`，`disposition` 取
+`fixed / rejected / intentional / not_important`。API 与 Web 控制台也接受
+`review_feedback`、`review_history`，报告 JSON 对应
+`reviewer_metrics`、`review_convergence`、`review_feedback`。
+
 ## 覆盖账本可视化
 
 覆盖率不是报个百分数就完事。覆盖账本回答三个审计问题：按层拆（system /

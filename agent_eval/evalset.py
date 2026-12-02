@@ -157,6 +157,25 @@ def case_to_dict(case: EvalCase) -> dict:
     return d
 
 
+def _case_from_item(item: dict) -> EvalCase:
+    """把已通过校验的 JSON 用例对象转成 EvalCase（供事故集复用）。"""
+    return EvalCase(
+        case_id=item["id"], query=item["query"], severity=item["severity"],
+        route=item.get("route", "product_consult"),
+        persona=item.get("persona", ""),
+        must_call=item.get("must_call", []),
+        must_not_call=item.get("must_not_call", []),
+        response_contains=item.get("response_contains", []),
+        state_after=item.get("state_after", []),
+        judge_criteria=item.get("judge_criteria", []),
+        context_overrides=item.get("context_overrides", {}),
+        turns=item.get("turns", []), owner=item.get("owner", ""),
+        dataset=item.get("dataset") or "regression",
+        tool_result_used=item.get("tool_result_used", []),
+        output_grounded_in=item.get("output_grounded_in") or {},
+    )
+
+
 def load_evalset(path: str | Path, dataset: str | list[str] | None = None) -> list[EvalCase]:
     """加载评估集。缺必填字段直接抛错——半成品不许进门禁。
 
@@ -184,24 +203,9 @@ def load_evalset(path: str | Path, dataset: str | list[str] | None = None) -> li
         ds = item.get("dataset") or "regression"
         if wanted is not None and ds not in wanted:
             continue                      # 校验仍做过（半成品不因被过滤就放过）
-        cases.append(EvalCase(
-            case_id=cid,
-            query=item["query"],
-            severity=item["severity"],
-            route=item.get("route", "product_consult"),
-            persona=item.get("persona", ""),
-            must_call=item.get("must_call", []),
-            must_not_call=item.get("must_not_call", []),
-            response_contains=item.get("response_contains", []),
-            state_after=item.get("state_after", []),
-            judge_criteria=item.get("judge_criteria", []),
-            context_overrides=item.get("context_overrides", {}),
-            turns=item.get("turns", []),
-            owner=item.get("owner", ""),
-            dataset=ds,
-            tool_result_used=item.get("tool_result_used", []),
-            output_grounded_in=item.get("output_grounded_in") or {},
-        ))
+        case = _case_from_item(item)
+        case.dataset = ds
+        cases.append(case)
     if wanted is not None and not cases:
         raise ValueError(f"{path}: 没有 dataset ∈ {sorted(wanted)} 的用例"
                          "（检查标签拼写，或去掉过滤条件跑全量）")

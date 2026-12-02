@@ -100,6 +100,9 @@ python3 run_eval.py --gate --baseline 0.95   # 门禁模式：比基线掉 2pp �
 | `harness.py` | 执行器：AgentAdapter 协议 + P1 断言（含证据接地）+ P2 语义判分接入 + 跑批 + 归因 + 门禁 + 运行指纹 / 失败回流 / 逐题对比 |
 | `judge.py` | P2 语义判分：LLM judge（带执行证据）+ 金标校准（一致率 ≥85% 且 Cohen's κ ≥0.8 才上岗） |
 | `review.py` | 零漏审：人工审核队列 + 签核闭环 + 内容指纹（未签核不放行） |
+| `convergence.py` | 审查收敛：重复 finding 抑制、仅看变化、3 轮后根因复核 |
+| `reviewer_metrics.py` | reviewer 自评：精确率 / 漏报率 / 重复报告率 / 收敛轮次 / 人工处置 |
+| `incidents.py` | 独立事故回归集：校验、回放、导出普通回归评估集 |
 | `report.py` | 覆盖账本可视化：单文件 HTML 审计报告（按层拆解 / 6 类原因 / 高风险红线） |
 | `evalset.py` | 评估集加载 + dataset 分层过滤 + 半成品字段直接报错 |
 | `models.py` / `attribution.py` / `replay.py` / `coverage.py` | 方法论内核（见下表） |
@@ -111,6 +114,7 @@ python3 run_eval.py --gate --baseline 0.95   # 门禁模式：比基线掉 2pp �
 | `coverage.py` | 覆盖单元 / 覆盖账本与 6 类未覆盖原因（只标注、不删除） |
 | `attribution.py` | 三层单归因（系统/轨迹/组件只认一层）/ 链路第一错 |
 | `replay.py` | 快照 / 回放三种情形（换提示词、换模型、换知识库）/ 回放门禁四档 |
+| `incidents.py` | 历史事故全量回放；每次 reviewer/Prompt/模型改动后重新评分 |
 
 ## Web 控制台
 

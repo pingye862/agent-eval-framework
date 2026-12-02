@@ -21,6 +21,11 @@ VALID_DECISIONS = ("approve", "reject")
 UNVERIFIED_STATUSES = ("skipped", "need_review")
 
 
+def _finding_id(case_id: str, assertion) -> str:
+    from convergence import finding_fingerprint
+    return finding_fingerprint(case_id, assertion)
+
+
 @dataclass(frozen=True)
 class ReviewSignoff:
     case_id: str
@@ -120,7 +125,9 @@ def build_review_queue(report, signoffs: SignoffSet | None = None) -> list[dict]
             "first_error": o.first_error.target if o.first_error else None,
             "attribution": o.attribution,
             "unverified": [
-                {"kind": a.kind, "status": a.result_status(), "detail": a.detail}
+                {"kind": a.kind, "status": a.result_status(), "detail": a.detail,
+                 "finding_id": _finding_id(o.case.case_id, a),
+                 "ground_truth": "", "disposition": ""}
                 for a in o.assertions if a.result_status() in UNVERIFIED_STATUSES
             ],
             "actual": {

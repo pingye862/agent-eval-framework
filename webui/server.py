@@ -589,6 +589,12 @@ class Handler(BaseHTTPRequestHandler):
                                     or not re.match(r"^[\w.-]{1,32}$", env)):
                 raise ValueError("env 只能是 1~32 位字母/数字/下划线/连字符/点")
             export_failures_flag = bool(body.get("export_failures", False))
+            review_feedback = body.get("review_feedback") or []
+            if not isinstance(review_feedback, list):
+                raise ValueError("review_feedback 应为数组")
+            review_history = body.get("review_history") or {}
+            if not isinstance(review_history, dict):
+                raise ValueError("review_history 应为对象")
             # 零漏审签核：只允许控制台目录下的文件名，避免任意路径读取。
             signoffs_name = (body.get("signoffs_path")
                              or os.environ.get("AGENT_EVAL_SIGNOFFS"))
@@ -645,6 +651,9 @@ class Handler(BaseHTTPRequestHandler):
             cases = load_evalset(meta["path"])
             report = BatchRunner(adapter, judge=judge).run_all(
                 cases, level=level, dataset=dataset, env=env)
+            from reviewer_metrics import validate_feedback
+            report.review_feedback = validate_feedback(review_feedback)
+            report.review_history = review_history
         except Exception as e:                            # noqa: BLE001
             self._json({"error": f"跑批失败: {e}"}, 500)
             return

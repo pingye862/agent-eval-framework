@@ -40,7 +40,10 @@ from agent_eval_lib import (BatchRunner, load_evalset, gate_decision,  # noqa: E
                             load_judge_from_env, report_to_dict,
                             compare_reports, format_compare, export_failures,
                             build_review_queue, export_review_queue,
-                            load_signoffs, review_stats)
+                            load_signoffs, review_stats,
+                            load_review_feedback, summarize_review_history,
+                            ReviewPolicy, replay_incidents,
+                            export_incident_evalset, load_incidents)
 from reference_agent import ReferenceAdapter, describe_protocol  # noqa: E402
 
 
@@ -74,11 +77,30 @@ def main() -> int:
                     help="已人工签核的审核队列 JSON；未签核项阻断门禁")
     ap.add_argument("--no-strict-review", action="store_true",
                     help="关闭零漏审门禁（仅本地演示/回归对照，生产禁用）")
+    ap.add_argument("--review-feedback", default=None,
+                    help="人工 finding 标签 JSON；计算精确率、漏报率、重复报告率")
+    ap.add_argument("--review-history", default=None,
+                    help="多轮审查历史 JSON；计算收敛轮次与根因复核动作")
+    ap.add_argument("--max-review-cycles", type=int, default=3,
+                    help="审查收敛上限（默认 3）")
+    ap.add_argument("--replay-incidents", default=None, help="独立事故回归集 JSON")
+    ap.add_argument("--incident-report", default=None, help="事故回放结果 JSON")
+    ap.add_argument("--export-incident-evalset", default=None,
+                    help="导出事故回归评估集（拒绝覆盖）")
     ap.add_argument("--demo-undetermined", action="store_true",
                     help="演示用：跑只含 judge_criteria 的反面教材集，观察 undetermined 拦截")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="逐条打印结果（用例 / 维度 / 有效断言数）")
     args = ap.parse_args()
+    if args.max_review_cycles < 1:
+        ap.error("--max-review-cycles 必须 ≥ 1")
+    if args.export_incident_evalset:
+        if not args.replay_incidents:
+            ap.error("--export-incident-evalset 需要同时提供 --replay-incidents")
+        n = export_incident_evalset(args.export_incident_evalset,
+                                    load_incidents(args.replay_incidents))
+        print(f"事故回归评估集已导出 {n} 条 → {args.export_incident_evalset}")
+        return 0
 
     evalset = (os.path.join(HERE, "evalset.undetermined-demo.json")
                if args.demo_undetermined else args.evalset)
@@ -99,6 +121,29 @@ def main() -> int:
 
     report = BatchRunner(ReferenceAdapter(), judge=judge).run_all(
         cases, level=args.level, dataset=args.dataset, env=args.env)
+    if args.review_feedback:
+        report.review_feedback = load_review_feedback(args.review_feedback)
+    if args.review_history:
+        with open(args.review_history, encoding="utf-8") as f:
+            history = json.load(f)
+        if not isinstance(history, list):
+            raise ValueError("--review-history 应为报告数组，或每轮用例数组的数组")
+        report.review_history = summarize_review_history(
+            history, ReviewPolicy(args.max_review_cycles))
+    if args.replay_incidents:
+        incident_result = replay_incidents(args.replay_incidents,
+                                           BatchRunner(ReferenceAdapter(), judge=judge),
+                                           level=args.level)
+        print(f"\n[事故回归] {incident_result['passed']}/{incident_result['total']} 通过，"
+              f"未定 {incident_result['undetermined']} 条")
+        for row in incident_result["incidents"]:
+            print(f"  - {row['incident_id']} → {row['case_status']}"
+                  f"（期望层 {row['expected_layer'] or '未标注'}，实际归因 {row['attribution'] or '无'}）")
+        if args.incident_report:
+            serial = {k: v for k, v in incident_result.items() if k != "report"}
+            with open(args.incident_report, "w", encoding="utf-8") as f:
+                json.dump(serial, f, ensure_ascii=False, indent=2)
+            print(f"事故回放报告: {args.incident_report}")
     print(report.text())
 
     if args.verbose:
