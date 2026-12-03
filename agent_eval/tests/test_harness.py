@@ -35,6 +35,10 @@ class StubAdapter(AgentAdapter):
 def _case(cid="c1", **kw):
     query = kw.pop("query", "q")
     severity = kw.pop("severity", "major")
+    if not any(k in kw for k in ("must_call", "must_not_call", "response_contains",
+                                 "state_after", "judge_criteria", "tool_result_used",
+                                 "output_grounded_in", "turns")):
+        kw["must_not_call"] = [{"tool": "__never__"}]
     return EvalCase(case_id=cid, query=query, severity=severity, **kw)
 
 
@@ -218,7 +222,9 @@ def test_gate_baseline_drop():
                                 _case("bad", query="bad", response_contains=["答案"])])
     ok, reasons = gate_decision(r, baseline_rate=1.0)
     assert not ok and any("下降" in x for x in reasons)
-    ok2, _ = gate_decision(r, baseline_rate=0.75)        # 持平基线 → 放行
+    ok2, _ = gate_decision(r, baseline_rate=0.75,
+                           min_success_rate=0.75,
+                           max_failed_nonblocker=1)      # 持平基线且允许临时质量线 → 放行
     assert ok2
 
 
@@ -246,6 +252,13 @@ class TurnAdapter(AgentAdapter):
 def _turn_case(**kw):
     kw.setdefault("case_id", "mt1")
     turns = kw.pop("turns")
+    case_keys = ("must_call", "must_not_call", "response_contains", "state_after",
+                 "judge_criteria", "tool_result_used", "output_grounded_in")
+    turn_keys = ("must_call", "must_not_call", "response_contains")
+    has_assertions = any(k in kw for k in case_keys) or any(
+        isinstance(t, dict) and any(t.get(k) for k in turn_keys) for t in turns)
+    if not has_assertions:
+        kw.setdefault("must_not_call", [{"tool": "__never__"}])
     return EvalCase(case_id=kw.pop("case_id"), query=kw.pop("query"),
                     severity="major", turns=turns, **kw)
 

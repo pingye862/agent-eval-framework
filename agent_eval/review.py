@@ -17,8 +17,16 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from evalset import case_to_dict
+
 VALID_DECISIONS = ("approve", "reject")
 UNVERIFIED_STATUSES = ("skipped", "need_review")
+
+
+def _canonical_digest(obj) -> str:
+    """对任意证据对象做稳定哈希；用哈希而非截断字符串，避免长返回值被绕过。"""
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _finding_id(case_id: str, assertion) -> str:
@@ -42,10 +50,13 @@ class SignoffSet:
     items: list[ReviewSignoff] = field(default_factory=list)
 
     def status(self, case_id: str, fingerprint: str) -> str:
-        """最新签核优先；指纹不匹配（内容已变）一律视为未审。"""
-        for item in reversed(self.items):
-            if item.case_id == case_id and item.fingerprint == fingerprint:
-                return item.decision
+        """指纹不匹配即未审；同一内容只要出现过 reject，就不能被后续 approve 覆盖。"""
+        matched = [x for x in self.items
+                   if x.case_id == case_id and x.fingerprint == fingerprint]
+        if any(x.decision == "reject" for x in matched):
+            return "reject"
+        if any(x.decision == "approve" for x in matched):
+            return "approve"
         return "pending"
 
     def approved(self, case_id: str, fingerprint: str) -> bool:
@@ -53,6 +64,10 @@ class SignoffSet:
 
 
 def _all_runs(outcome) -> list:
+    # repeat>1 时优先取全部复跑轨迹，避免只签核了 base run 的证据。
+    runs = getattr(outcome, "repeat_runs", None) or []
+    if runs:
+        return list(runs)
     runs = getattr(outcome, "runs", None) or []
     if runs:
         return list(runs)
@@ -72,6 +87,10 @@ def review_reasons(outcome) -> list[str]:
         s = a.result_status()
         if s in UNVERIFIED_STATUSES:
             reasons.append(f"{a.kind}:{s}")
+    if not getattr(outcome, "declared", None):
+        reasons.append("no_assertions:用例未声明任何判分断言")
+    if getattr(outcome, "state_unstable", False):
+        reasons.append("state_unstable:复跑判定状态不一致")
     if getattr(outcome, "flaky", False):
         reasons.append("flaky:复跑结果不一致")
     if getattr(outcome, "case_status", "") == "undetermined":
@@ -79,25 +98,46 @@ def review_reasons(outcome) -> list[str]:
     return reasons
 
 
-def review_fingerprint(outcome) -> str:
-    """审核内容指纹：输出 / 工具轨迹 / 未验断言任一变化即令签核失效。"""
-    last = _last_run(outcome)
+def review_fingerprint(outcome, report=None) -> str:
+    """签核绑定完整证据：用例定义、全部轨迹、未验断言及运行环境上下文。"""
+    case_dict = case_to_dict(outcome.case)
+    runs = _all_runs(outcome)
+    run_evidence = []
+    for r in runs:
+        run_evidence.append({
+            "query": getattr(r, "query", ""),
+            "final_output": getattr(r, "final_output", ""),
+            "error": getattr(r, "error", None),
+            "retrieved": _canonical_digest(getattr(r, "retrieved", None) or []),
+            "state": _canonical_digest(getattr(r, "state", None) or {}),
+            "versions": _canonical_digest(getattr(r, "versions", None) or {}),
+            "tool_calls": [
+                {"name": t.name, "args": t.args, "ok": t.ok,
+                 "result": _canonical_digest(getattr(t, "result", None))}
+                for t in (getattr(r, "tool_calls", None) or [])
+            ],
+        })
+    context = {}
+    if report is not None:
+        fp = report.fingerprint()
+        context = {k: fp.get(k) for k in ("env", "dataset", "level", "repeat",
+                                          "config_sig", "versions")}
+    else:
+        context = dict(getattr(outcome, "fingerprint_context", None) or {})
     payload = {
         "case_id": outcome.case.case_id,
-        "query": outcome.case.query,
-        "final_output": (getattr(last, "final_output", "") or "") if last else "",
-        "tool_calls": [
-            {"name": t.name, "args": t.args, "ok": t.ok,
-             "result": str(getattr(t, "result", ""))[:500]}
-            for r in _all_runs(outcome)
-            for t in (getattr(r, "tool_calls", None) or [])
-        ],
+        "case_hash": _canonical_digest(case_dict),
+        "case_definition": case_dict,
+        "context": context,
+        "runs": run_evidence,
         "unverified": [
             {"kind": a.kind, "status": a.result_status(), "detail": a.detail}
             for a in (getattr(outcome, "assertions", []) or [])
             if a.result_status() in UNVERIFIED_STATUSES
         ],
+        "case_status": getattr(outcome, "case_status", ""),
         "flaky": bool(getattr(outcome, "flaky", False)),
+        "state_unstable": bool(getattr(outcome, "state_unstable", False)),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -110,7 +150,7 @@ def build_review_queue(report, signoffs: SignoffSet | None = None) -> list[dict]
         reasons = review_reasons(o)
         if not reasons:
             continue
-        fp = review_fingerprint(o)
+        fp = review_fingerprint(o, report)
         status = signoffs.status(o.case.case_id, fp) if signoffs else "pending"
         last = _last_run(o)
         items.append({

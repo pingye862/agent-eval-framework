@@ -30,7 +30,7 @@ agent_eval/
 
 ```bash
 cd agent_eval
-python -m pytest tests/ -v          # 框架自身单元测试（与 webui 测试合计 230 条，以 --collect-only 为准）
+python -m pytest tests/ -v          # 框架自身单元测试（与 webui 测试合计条数动态变化，以 --collect-only 实测为准，勿写死数字）
 
 # 完整接入示例（推荐先跑这个）
 cd examples/demo_project

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent_eval"
+version = "0.3.0"
+description = "Agent 评测框架：P1/P2 分层判分、金标校准 judge、零漏审门禁、回放对比与统计校验"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "agent-eval-framework" }]
+keywords = ["agent", "evaluation", "llm", "judge", "ci-gate"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools]
+packages = ["agent_eval"]
+
+[tool.pytest.ini_options]
+testpaths = ["agent_eval/tests"]

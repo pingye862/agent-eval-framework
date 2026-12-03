@@ -14,6 +14,7 @@ from models import AttributionLayer
 
 VALID_SOURCES = ("online", "user_feedback", "human_review", "incident_review")
 VALID_LAYERS = tuple(x.value for x in AttributionLayer)
+VALID_LEVELS = ("L0", "L1", "L2")
 
 
 @dataclass
@@ -26,6 +27,7 @@ class Incident:
     expected_layer: str = ""
     fixed_at: str = ""
     note: str = ""
+    level: str = "L0"
 
     def to_dict(self) -> dict:
         return {
@@ -36,6 +38,7 @@ class Incident:
             "expected_layer": self.expected_layer,
             "fixed_at": self.fixed_at,
             "note": self.note,
+            "level": self.level,
             "case": case_to_dict(self.case),
         }
 
@@ -61,6 +64,9 @@ def validate_incident(raw: dict, index: int = 0) -> Incident:
     expected_layer = raw.get("expected_layer", "")
     if expected_layer and expected_layer not in VALID_LAYERS:
         raise ValueError(f"{where} expected_layer 非法: {expected_layer!r}（允许 {VALID_LAYERS}）")
+    level = str(raw.get("level") or "L0").upper()
+    if level not in VALID_LEVELS:
+        raise ValueError(f"{where} level 非法: {level!r}（允许 {VALID_LEVELS}）")
     root_cause = _require_text(raw, "root_cause", where)
     case_raw = raw.get("case")
     if not isinstance(case_raw, dict):
@@ -75,7 +81,7 @@ def validate_incident(raw: dict, index: int = 0) -> Incident:
         missed_by=[x.strip() for x in missed_by], root_cause=root_cause,
         expected_layer=expected_layer,
         fixed_at=str(raw.get("fixed_at") or "").strip(),
-        note=str(raw.get("note") or "").strip(),
+        note=str(raw.get("note") or "").strip(), level=level,
     )
 
 
@@ -116,41 +122,98 @@ def export_incident_evalset(path: str | Path, incidents: list[Incident]) -> int:
     return len(rows)
 
 
-def replay_incidents(path: str | Path, runner, level: str = "L0",
+def replay_incidents(path: str | Path, runner, level: str | None = None,
                      context: dict | None = None, repeat: int = 1) -> dict:
-    """回放全部事故用例，并映射回 incident_id / root_cause / expected_layer。"""
+    """回放事故并生成可阻断门禁的结论。
+
+    除 case_status 外，还校验 expected_layer/missed_by 是否真的被本次有效断言覆盖，
+    避免一条无关关键词断言把历史事故「碰巧跑绿」。
+    """
+    if level is not None and str(level).upper() not in VALID_LEVELS:
+        raise ValueError(f"回放 level 非法: {level!r}（允许 {VALID_LEVELS}）")
     incidents = load_incidents(path)
-    report = runner.run_all([x.case for x in incidents], level=level,
-                            context=context, repeat=repeat)
-    by_case = {o.case.case_id: o for o in report.outcomes}
-    rows = []
+    groups: dict[str, list[Incident]] = {}
+    for incident in incidents:
+        effective_level = str(level or incident.level).upper()
+        groups.setdefault(effective_level, []).append(incident)
+
+    from harness import EvalReport  # 延迟导入，避免 import 环
+    reports: list[EvalReport] = []
+    outcomes = []
+    for lv, group in groups.items():
+        rep = runner.run_all([x.case for x in group], level=lv,
+                             context=context, repeat=repeat)
+        reports.append(rep)
+        outcomes.extend(rep.outcomes)
+    first = reports[0]
+    combined = EvalReport(
+        level=",".join(sorted(groups)), outcomes=outcomes, repeat=repeat,
+        run_id=first.run_id, env=first.env, dataset=first.dataset, ts=first.ts,
+    )
+    by_case = {o.case.case_id: o for o in outcomes}
+    rows, gate_reasons = [], []
     for incident in incidents:
         outcome = by_case[incident.case.case_id]
+        effective = outcome.effective
+        layers = {a.layer.value for a in effective}
+        kinds = {a.kind for a in outcome.declared}
+        checked = layers | kinds
+        expected_layer_ok = (
+            not incident.expected_layer
+            or incident.expected_layer in layers
+            or (outcome.case_status == "failed"
+                and outcome.attribution == incident.expected_layer)
+        )
+        missed_by_checked = all(x in checked for x in incident.missed_by)
+        reasons = []
+        if outcome.case_status == "failed":
+            reasons.append("事故回放失败")
+        elif outcome.case_status == "undetermined":
+            reasons.append("事故回放未有效测试")
+        if not expected_layer_ok:
+            reasons.append(f"期望层 {incident.expected_layer} 未被有效断言覆盖")
+        if not missed_by_checked:
+            reasons.append("漏检来源 " + ", ".join(incident.missed_by) + " 未被本次断言覆盖")
+        if outcome.review_required:
+            reasons.append("存在待人工审核信号")
+        regression_ok = (outcome.case_status == "passed" and expected_layer_ok
+                         and missed_by_checked and not outcome.review_required)
+        for reason in reasons:
+            gate_reasons.append(f"{incident.incident_id}: {reason}")
         rows.append({
             "incident_id": incident.incident_id,
             "case_id": incident.case.case_id,
             "source": incident.source,
             "root_cause": incident.root_cause,
             "expected_layer": incident.expected_layer,
+            "expected_layer_ok": expected_layer_ok,
             "missed_by": incident.missed_by,
+            "missed_by_checked": missed_by_checked,
             "fixed_at": incident.fixed_at,
+            "level": str(level or incident.level).upper(),
             "case_status": outcome.case_status,
-            "passed": outcome.passed,
+            "passed": regression_ok,
+            "regression_ok": regression_ok,
             "review_required": outcome.review_required,
             "first_error": outcome.first_error.target if outcome.first_error else None,
             "attribution": outcome.attribution,
+            "checked_layers": sorted(layers),
+            "checked_kinds": sorted(kinds),
         })
-    passed = sum(1 for x in rows if x["case_status"] == "passed")
-    determined = sum(1 for x in rows if x["case_status"] != "undetermined")
+    passed = sum(1 for x in rows if x["regression_ok"])
     return {
-        "run_id": report.run_id,
+        "run_id": combined.run_id,
         "total": len(rows),
         "passed": passed,
         "failed": sum(1 for x in rows if x["case_status"] == "failed"),
         "undetermined": sum(1 for x in rows if x["case_status"] == "undetermined"),
-        "success_rate": passed / determined if determined else 0.0,
+        "invalid": sum(1 for x in rows if x["case_status"] == "passed" and not x["regression_ok"]),
+        "success_rate": passed / len(rows) if rows else 0.0,
+        "levels": sorted(groups),
+        "gate_ok": not gate_reasons,
+        "gate_reasons": gate_reasons,
         "incidents": rows,
-        "report": report,
+        "report": combined,
     }
 
 

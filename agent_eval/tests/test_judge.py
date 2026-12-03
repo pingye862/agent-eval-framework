@@ -61,6 +61,7 @@ class StubAdapter(AgentAdapter):
 
 def _case(**kw):
     kw.setdefault("judge_criteria", ["回答必须包含商品数量"])
+    kw.setdefault("must_not_call", [{"tool": "__never__"}])
     return EvalCase(case_id=kw.pop("id", "c1"), query="推荐个充电宝",
                     severity=kw.pop("severity", "major"), **kw)
 
@@ -128,10 +129,17 @@ def test_judge_renders_dialogue_separately_from_truncated_execution_evidence():
 # ---------- 校准 ----------
 
 def test_calibrate_passes_on_perfect_labels():
-    human = ["pass"] * 180 + ["fail"] * 20
+    """新校准口径：perfect labels 也必须正负类各 ≥30 才给上岗。"""
+    human = ["pass"] * 170 + ["fail"] * 30
     rep = calibrate_judge(list(human), human)
     assert rep.qualified and rep.agreement == 1.0 and rep.kappa == 1.0
     assert rep.need_review_count == 0 and rep.need_review_rate == 0.0
+    assert rep.positive_count == 170 and rep.negative_count == 30
+    # 负向锁：fail 只有 20 条（< 30）时，哪怕 100% 一致也不合格
+    weak = ["pass"] * 180 + ["fail"] * 20
+    rep_weak = calibrate_judge(list(weak), weak)
+    assert not rep_weak.qualified
+    assert any("正负类样本不足" in x for x in rep_weak.issues)
 
 
 def test_calibrate_chance_agreement_fails_kappa_gate():
@@ -151,13 +159,21 @@ def test_calibrate_below_agreement_gate_not_qualified():
 
 
 def test_calibrate_need_review_is_a_separate_category():
+    """need_review 是弃判：不纳入 κ（只在已判样本上算二值 κ），弃判率独立统计。
+
+    已判样本 (pass150/fail30 对 pass150/fail30) 完美一致 → κ=1.0；
+    全量观测一致率 0.9（20 条弃判视为不一致）；弃判率 0.1 > 0.05 → 不合格。
+    """
     human = ["pass"] * 150 + ["fail"] * 50
     machine = ["pass"] * 150 + ["fail"] * 30 + ["need_review"] * 20
     rep = calibrate_judge(machine, human)
-    # 观测一致率 0.9，随机一致率为 0.75×0.75 + 0.15×0.25 = 0.6。
-    assert rep.agreement == 0.9 and rep.kappa == 0.75
+    assert rep.agreement == 0.9                      # 弃判计入一致率分母
+    assert rep.kappa == 1.0                          # κ 只算已判的 180 条，完美一致
+    assert rep.judged_count == 180                   # need_review 不进入 κ 样本
     assert rep.need_review_count == 20 and rep.need_review_rate == 0.1
-    assert rep.pass_agreement and not rep.pass_kappa and not rep.qualified
+    assert rep.pass_agreement and rep.pass_kappa     # 一致率与 κ 本身都达标
+    assert not rep.qualified                         # 但弃判率超限拦下
+    assert any("弃判率" in x for x in rep.issues)
 
 
 def test_calibrate_all_need_review_stays_in_denominator():

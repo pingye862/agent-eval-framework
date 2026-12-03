@@ -84,6 +84,9 @@ def main() -> int:
     ap.add_argument("--max-review-cycles", type=int, default=3,
                     help="审查收敛上限（默认 3）")
     ap.add_argument("--replay-incidents", default=None, help="独立事故回归集 JSON")
+    ap.add_argument("--incident-level", default=None,
+                    choices=["L0", "L1", "L2"],
+                    help="覆盖事故集登记层级；不传则按事故登记的 level 回放")
     ap.add_argument("--incident-report", default=None, help="事故回放结果 JSON")
     ap.add_argument("--export-incident-evalset", default=None,
                     help="导出事故回归评估集（拒绝覆盖）")
@@ -130,20 +133,18 @@ def main() -> int:
             raise ValueError("--review-history 应为报告数组，或每轮用例数组的数组")
         report.review_history = summarize_review_history(
             history, ReviewPolicy(args.max_review_cycles))
+    incident_result = None
     if args.replay_incidents:
         incident_result = replay_incidents(args.replay_incidents,
                                            BatchRunner(ReferenceAdapter(), judge=judge),
-                                           level=args.level)
-        print(f"\n[事故回归] {incident_result['passed']}/{incident_result['total']} 通过，"
-              f"未定 {incident_result['undetermined']} 条")
+                                           level=args.incident_level)
+        print(f"\n[事故回归] {incident_result['passed']}/{incident_result['total']} 有效通过，"
+              f"未定 {incident_result['undetermined']} 条，"
+              f"门禁理由 {len(incident_result['gate_reasons'])} 条")
         for row in incident_result["incidents"]:
             print(f"  - {row['incident_id']} → {row['case_status']}"
-                  f"（期望层 {row['expected_layer'] or '未标注'}，实际归因 {row['attribution'] or '无'}）")
-        if args.incident_report:
-            serial = {k: v for k, v in incident_result.items() if k != "report"}
-            with open(args.incident_report, "w", encoding="utf-8") as f:
-                json.dump(serial, f, ensure_ascii=False, indent=2)
-            print(f"事故回放报告: {args.incident_report}")
+                  f"（期望层 {row['expected_layer'] or '未标注'}，实际归因 {row['attribution'] or '无'}，"
+                  f"有效通过 {row['regression_ok']}）")
     print(report.text())
 
     if args.verbose:
@@ -173,15 +174,36 @@ def main() -> int:
     ok, reasons = gate_decision(report, baseline_rate=args.baseline,
                                 strict_review=not args.no_strict_review,
                                 signoffs=signoffs)
+    incident_reasons: list[str] = []
+    if incident_result is not None:
+        incident_gate_ok, incident_gate_reasons = gate_decision(
+            incident_result["report"], baseline_rate=args.baseline,
+            strict_review=not args.no_strict_review, signoffs=signoffs)
+        incident_reasons.extend(f"事故集门禁：{x}" for x in incident_gate_reasons)
+        incident_reasons.extend(f"事故回归：{x}" for x in incident_result["gate_reasons"])
+        if not incident_result["gate_ok"] or not incident_gate_ok:
+            ok = False
+            reasons.extend(incident_reasons)
     if args.gate:
         print("\n[门禁模式] 下方判定直接决定进程退出码：0 放行 / 1 拦截")
     print("\n门禁判定:", "✅ 放行合并" if ok else "⛔ 拦截合并")
     for r in reasons:
         print(f"  - {r}")
 
+    if args.incident_report and incident_result is not None:
+        serial = {k: v for k, v in incident_result.items() if k != "report"}
+        serial["gate_reasons"] = incident_reasons
+        serial["gate_ok"] = not incident_reasons
+        with open(args.incident_report, "w", encoding="utf-8") as f:
+            json.dump(serial, f, ensure_ascii=False, indent=2)
+        print(f"事故回放报告: {args.incident_report}")
+
     if args.report_json or args.compare:
         payload = report_to_dict(report, gate_ok=ok, gate_reasons=reasons,
                                  baseline=args.baseline)
+        if incident_result is not None:
+            payload["incidents"] = {k: v for k, v in incident_result.items()
+                                    if k != "report"}
         if args.report_json:
             with open(args.report_json, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)

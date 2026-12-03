@@ -30,6 +30,10 @@ class StubAdapter(AgentAdapter):
 def _case(cid="c1", **kw):
     query = kw.pop("query", "q")
     severity = kw.pop("severity", "major")
+    if not any(k in kw for k in ("must_call", "must_not_call", "response_contains",
+                                 "state_after", "judge_criteria", "tool_result_used",
+                                 "output_grounded_in", "turns")):
+        kw["must_not_call"] = [{"tool": "__never__"}]
     return EvalCase(case_id=cid, query=query, severity=severity, **kw)
 
 
@@ -111,7 +115,7 @@ def test_mixed_skipped_with_effective_assertion_still_passed():
 def test_case_status_three_states():
     """三态判定：failed / undetermined / passed。"""
     def outcome(assertions):
-        return CaseOutcome(_case(), None, assertions, True, None, None)
+        return CaseOutcome(_case(), None, assertions, None, None)
 
     failed = [AssertionResult("no_error", True, ""),
               AssertionResult("must_call", False, "缺工具")]

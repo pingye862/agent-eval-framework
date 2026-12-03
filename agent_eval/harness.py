@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import time
 import uuid
@@ -216,6 +217,42 @@ def _dedup_pairs(pairs) -> list[tuple[str, str]]:
     return uniq
 
 
+def _is_word_char(c: str) -> bool:
+    """ASCII 词字符（字母 / 数字 / 下划线）—— 值被它们贴住即视为 token 内部。
+
+    注意不能用 str.isalnum()：中文字符也算 alnum，会把「售价5999元」里
+    紧贴汉字的正常数字命中误杀。汉字天然是词边界，不算贴住。
+    """
+    return c.isascii() and (c.isalnum() or c == "_")
+
+
+def _boundary_hit(n: str, norm_out: str) -> bool:
+    """显式证据值的 token / 数字边界匹配。
+
+    - 值必须作为独立 token 出现在回答里："20" 不命中 "2024" / "120"
+    - 小数点夹在数字之间属于数字内部："20" 不命中 "20.5"，"6.1" 不命中 "26.1"
+    - 全角/半角与千分位兼容已由 _norm_value 完成："5999" 与 "5,999"、
+      "６.１" 与 "6.1" 依旧互相命中
+    """
+    if not n or not norm_out:
+        return False
+    start = norm_out.find(n)
+    while start != -1:
+        end = start + len(n)
+        before = norm_out[start - 1] if start > 0 else ""
+        after = norm_out[end] if end < len(norm_out) else ""
+        ok_before = (not before
+                     or (not _is_word_char(before)
+                         and not (before == "." and n[0].isdigit())))
+        ok_after = (not after
+                    or (not _is_word_char(after)
+                        and not (after == "." and n[-1].isdigit())))
+        if ok_before and ok_after:
+            return True
+        start = norm_out.find(n, start + 1)
+    return False
+
+
 def _evidence_pairs(obj) -> list[tuple[str, str]]:
     """从返回值抽出 (原值, 归一化值) 候选，过滤太短/太长的噪音，去重。"""
     pairs: list[tuple[str, str]] = []
@@ -278,7 +315,7 @@ def _grounding_assertions(case: EvalCase, runs: list[AgentRun]) -> list[Assertio
                 "（在 ToolCallRecord.result 填充即可启用）",
                 AttributionLayer.TRAJECTORY, skipped=True, status="skipped"))
             continue
-        hits = [raw for raw, n in pairs if n in norm_out]
+        hits = [raw for raw, n in pairs if _boundary_hit(n, norm_out)]
         ok = len(hits) >= min_values
         results.append(AssertionResult(
             "tool_result_used", ok,
@@ -310,7 +347,7 @@ def _grounding_assertions(case: EvalCase, runs: list[AgentRun]) -> list[Assertio
                 "无可用执行证据（tool result / retrieved 均未上报），接地断言跳过",
                 AttributionLayer.TRAJECTORY, skipped=True, status="skipped"))
         else:
-            hits = [raw for raw, n in uniq if n in norm_out]
+            hits = [raw for raw, n in uniq if _boundary_hit(n, norm_out)]
             ok = len(hits) >= min_values
             results.append(AssertionResult(
                 "output_grounded_in", ok,
@@ -452,18 +489,25 @@ class CaseOutcome:
     case: EvalCase
     run: Optional[AgentRun]
     assertions: list[AssertionResult]
-    passed: bool
     first_error: Optional[TraceStep]
     attribution: Optional[str]
     pass_runs: int = 1          # repeat>1 时：通过次数（pass^k 口径 = 全过才算过）
     total_runs: int = 1
     runs: Optional[list[AgentRun]] = None   # 多轮对话时：每一轮的 AgentRun（单轮为 None）
     session_id: str = ""        # 实际生效的会话标识（快照按会话归并回放）
+    state_unstable: bool = False            # repeat>1 时判定状态出现 passed/undetermined 摇摆
+    repeat_runs: list[AgentRun] = field(default_factory=list)  # repeat>1 的全部轨迹，供签核指纹使用
+    fingerprint_context: dict = field(default_factory=dict)    # run_all 回写的可比性上下文
+
+    @property
+    def passed(self) -> bool:
+        """派生只读：唯一判定源是 case_status，禁止再维护第二个通过字段。"""
+        return self.case_status == "passed"
 
     @property
     def flaky(self) -> bool:
-        """有通过有失败 —— 非确定性信号，进报告单独列示。"""
-        return 0 < self.pass_runs < self.total_runs
+        """通过数不一致，或复跑判定状态不稳定 —— 都属非确定性信号。"""
+        return self.state_unstable or 0 < self.pass_runs < self.total_runs
 
     @property
     def unverified(self) -> list[AssertionResult]:
@@ -487,6 +531,11 @@ class CaseOutcome:
         return bool(self.review_reasons)
 
     @property
+    def declared(self) -> list[AssertionResult]:
+        """声明过的判分断言（含 skipped / need_review）。no_error 只是结构占位。"""
+        return [a for a in self.assertions if a.kind != "no_error"]
+
+    @property
     def effective(self) -> list[AssertionResult]:
         """真正参与判定的断言。no_error 是结构性占位（Agent 跑通），不算判分依据。"""
         return [a for a in self.assertions
@@ -495,17 +544,17 @@ class CaseOutcome:
 
     @property
     def undetermined(self) -> bool:
-        """没有任何有效断言、且存在被跳过的断言 —— 这条用例其实没测过。"""
+        """没有任何有效断言 —— 这条用例其实没测过，不论是否有 skipped 占位。"""
         return (not any(a.result_status() == "failed" for a in self.assertions)
-                and bool(self.unverified) and not self.effective)
+                and not self.effective)
 
     @property
     def case_status(self) -> str:
         """三态判定：passed / failed / undetermined。
 
-        - 任一断言 failed → failed（与 passed 原义一致）
-        - 有 skipped/need_review 但无任何有效断言 → undetermined（不计入通过率）
-        - 有 skipped/need_review 但存在有效断言 → 按有效断言判（仅标注不阻断）
+        - 任一断言 failed → failed
+        - 无任何有效断言 → undetermined（不计入通过率）
+        - 其余为 passed；skipped/need_review 仍会进零漏审队列
         """
         if any(a.result_status() == "failed" for a in self.assertions):
             return "failed"
@@ -513,7 +562,9 @@ class CaseOutcome:
 
     def failed_details(self) -> list[str]:
         details = [f"[{a.kind}] {a.detail}" for a in self.assertions if not a.ok]
-        if self.flaky:
+        if self.state_unstable:
+            details.append(f"[flaky/state_unstable] 复跑 {self.total_runs} 次判定状态不稳定")
+        elif self.flaky:
             details.append(f"[flaky] 复跑 {self.total_runs} 次仅通过 {self.pass_runs} 次")
         return details
 
@@ -605,7 +656,8 @@ class EvalReport:
         return out
 
     def blockers_failed(self) -> list[CaseOutcome]:
-        return [o for o in self.outcomes if not o.passed and o.case.severity == "blocker"]
+        return [o for o in self.outcomes
+                if o.case_status == "failed" and o.case.severity == "blocker"]
 
     def blockers_undetermined(self) -> list[CaseOutcome]:
         """blocker 未有效测试 —— 门禁必须拒绝，不能当作绿灯。"""
@@ -658,16 +710,22 @@ class EvalReport:
         return [o for o in self.outcomes if o.review_required]
 
     def versions_summary(self) -> dict:
-        """版本四要素汇总，供报告留档与版本对比。
+        """版本四要素汇总；单一值保持原格式，多值混合显式记录分布。
 
-        遍历全部轮次（多轮用例的末轮版本才代表本次生效配置），按轮次顺序覆盖；
-        否则 config_sig 不含版本，换模型版本的两份报告会被误判为可比。
+        旧实现用 summary.update() 让最后一个版本覆盖前面所有版本，
+        使同一报告里混入 v1/v2/v3 时 config_sig 仍声称只有 v3。
         """
-        summary: dict = {}
+        counts: dict[str, dict[str, int]] = {}
         for o in self.outcomes:
             for r in _runs_of(o):
-                if r.versions:
-                    summary.update(_safe_value(r.versions))
+                for k, v in (_safe_value(r.versions) or {}).items():
+                    key, value = str(k), str(v)
+                    counts.setdefault(key, {})
+                    counts[key][value] = counts[key].get(value, 0) + 1
+        summary: dict = {}
+        for key, values in counts.items():
+            summary[key] = next(iter(values)) if len(values) == 1 \
+                else {"mixed": dict(sorted(values.items()))}
         return summary
 
     def text(self) -> str:
@@ -709,7 +767,7 @@ class EvalReport:
                              + "; ".join(a.detail for a in o.assertions
                                          if a.kind == "semantic"
                                          and a.result_status() == "need_review"))
-        bad = [o for o in self.outcomes if not o.passed]
+        bad = [o for o in self.outcomes if o.case_status == "failed"]
         if bad:
             lines.append("-" * 62)
             for o in bad:
@@ -758,7 +816,10 @@ class BatchRunner:
         results = assert_case(case, all_runs)
         if len(all_runs) >= 1 + len(case.turns):
             results += self._semantic_assertions(case, all_runs, level)
-        passed = all(r.ok for r in results if not r.skipped)
+        effective = [r for r in results
+                     if r.result_status() in ("passed", "failed") and r.kind != "no_error"]
+        # 没有任何有效断言时不能算通过：case_status 会据此判 undetermined。
+        passed = bool(effective) and all(r.ok for r in results if not r.skipped)
 
         # 两个独立的归因口径，别混：
         # - first_error（链路第一错）：按断言链路顺序取第一个失败环节 —— 定位用
@@ -779,9 +840,10 @@ class BatchRunner:
             ]
             first_error = FirstErrorFinder(steps).find()
         return CaseOutcome(case, all_runs[0] if all_runs else None,
-                           results, passed, first_error, attribution,
+                           results, first_error, attribution,
                            runs=(all_runs if len(all_runs) > 1 else None),
-                           session_id=effective_sid)
+                           session_id=effective_sid,
+                           repeat_runs=list(all_runs))
 
     def _semantic_assertions(self, case: EvalCase,
                              runs: list[AgentRun], level: str) -> list[AssertionResult]:
@@ -835,17 +897,35 @@ class BatchRunner:
 
     def _run_repeats(self, case: EvalCase, repeat: int,
                      context: dict | None, level: str = "L0") -> CaseOutcome:
-        """复跑聚合：全过才算过；优先保留首次失败的断言和轨迹。"""
+        """复跑聚合：全过才算过；所有轮次的不确定信号都必须保留。"""
         outcomes = [self.run_case(case, context, level=level) for _ in range(repeat)]
         pass_runs = sum(1 for o in outcomes if o.passed)
-        base = next((o for o in outcomes if not o.passed), outcomes[0])
+        statuses = {o.case_status for o in outcomes}
+        state_unstable = (len(statuses) > 1
+                          or any(o.review_required or o.unverified for o in outcomes))
+        # 优先保留失败轨迹；否则保留带不确定信号的轨迹；最后才用首次轨迹。
+        base = (next((o for o in outcomes if o.case_status == "failed"), None)
+                or next((o for o in outcomes if o.review_required
+                         or o.case_status == "undetermined"), outcomes[0]))
+        seen = {(a.kind, a.result_status(), a.detail) for a in base.assertions}
+        extra: list[AssertionResult] = []
+        for o in outcomes:
+            if o is base:
+                continue
+            for a in o.unverified:
+                key = (a.kind, a.result_status(), a.detail)
+                if key not in seen:
+                    seen.add(key)
+                    extra.append(a)
+        all_repeat_runs = [r for o in outcomes for r in (o.repeat_runs or [])]
         return CaseOutcome(
-            case=base.case, run=base.run, assertions=base.assertions,
-            passed=(pass_runs == repeat),
+            case=base.case, run=base.run, assertions=base.assertions + extra,
             first_error=base.first_error, attribution=base.attribution,
             pass_runs=pass_runs, total_runs=repeat,
             runs=base.runs,          # 多轮轨迹必须透传，否则快照只剩第 1 轮
             session_id=base.session_id,
+            state_unstable=state_unstable,
+            repeat_runs=all_repeat_runs,
         )
 
     def run_all(self, cases: list[EvalCase], level: str = "L0",
@@ -897,13 +977,19 @@ class BatchRunner:
                         outcomes[i] = _failed_outcome(cases[i], f"框架执行异常: {e!r}")
         ds_label = (dataset if isinstance(dataset, str)
                     else ",".join(sorted(dataset)) if dataset else "")
-        return EvalReport(
+        report = EvalReport(
             level=level, outcomes=outcomes, repeat=repeat,
             run_id=uuid.uuid4().hex[:12],
             env=env or os.environ.get("EVAL_ENV") or "local",
             dataset=ds_label,
             ts=time.strftime("%Y-%m-%dT%H:%M:%S"),
         )
+        fp = report.fingerprint()
+        context = {k: fp.get(k) for k in ("env", "dataset", "level", "repeat",
+                                          "config_sig", "versions")}
+        for outcome in outcomes:
+            outcome.fingerprint_context = dict(context)
+        return report
 
 
 # ---------- 门禁判定（baseline 由调用方传入） ----------
@@ -912,29 +998,53 @@ def _failed_outcome(case: EvalCase, message: str) -> CaseOutcome:
     """用例级异常兜底：转成 no_error 失败，一条坏用例不毁整批。"""
     run = AgentRun(query=case.query, final_output="", error=message)
     results = assert_case(case, [run])
-    return CaseOutcome(case, run, results, False, None, None, session_id="")
+    return CaseOutcome(case, run, results, None, None, session_id="",
+                       repeat_runs=[run])
 
 
 def gate_decision(report: EvalReport, baseline_rate: Optional[float] = None,
                   drop_pp: float = 2.0, strict_review: bool = True,
-                  signoffs=None) -> tuple[bool, list[str]]:
-    """返回 (是否放行, 触发的规则列表)。blocker 一票否决，不参与百分比稀释。
+                  signoffs=None, min_success_rate: float = 1.0,
+                  max_failed_nonblocker: int = 0) -> tuple[bool, list[str]]:
+    """返回 (是否放行, 触发的规则列表)。默认采用 fail-closed 的绝对质量线。
 
-    零漏审（strict_review=True，默认）：任何不确定用例未完成人工签核，
-    一律拒绝放行，不区分 severity、不被有效断言掩盖。签核由
-    review.load_signoffs() 提供且绑定内容指纹 —— 输出或轨迹变化后旧签核失效。
-
-    纵深防御：空报告、全部用例未有效测试（undetermined）、blocker 未测，
-    都不能当作绿灯放行。
-
-    兼容口径：strict_review=False 回到历史行为（其余 undetermined 只标注、
-    不阻断）。仅用于本地演示与回归对照，生产门禁不应关闭。
+    关键口径：
+    - 唯一判定源是 case_status；passed 只是派生只读字段。
+    - 默认 min_success_rate=1.0、max_failed_nonblocker=0：非 blocker 失败同样拦截。
+    - baseline_rate / drop_pp / min_success_rate 必须是有限数且在合法范围内。
+    - 零断言用例无论 strict_review 是否开启，都直接拒绝。
+    - 事故回放门禁由 CLI 单独合并，见 replay_incidents/incident gate。
     """
+    reasons: list[str] = []
+    # 门禁参数本身不可被请求方用 NaN/Inf/越界值关闭。
+    for name, value in (("min_success_rate", min_success_rate),
+                        ("drop_pp", drop_pp),
+                        ("baseline_rate", baseline_rate)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(float(value)):
+            reasons.append(f"门禁参数 {name} 非法: 必须是有限数（实际 {value!r}）")
+    if not reasons:
+        if not 0.0 <= float(min_success_rate) <= 1.0:
+            reasons.append("min_success_rate 必须在 0~1 之间")
+        if float(drop_pp) < 0:
+            reasons.append("drop_pp 必须 ≥ 0")
+        if baseline_rate is not None and not 0.0 <= float(baseline_rate) <= 1.0:
+            reasons.append("baseline_rate 必须在 0~1 之间")
+        if isinstance(max_failed_nonblocker, bool) \
+                or not isinstance(max_failed_nonblocker, int) \
+                or max_failed_nonblocker < 0:
+            reasons.append("max_failed_nonblocker 必须是 ≥0 的整数")
+    if reasons:
+        return False, reasons
     if report.total == 0:
         return False, ["空报告（0 条用例），拒绝放行"]
+    no_assertion = [o.case.case_id for o in report.outcomes if not o.declared]
+    if no_assertion:
+        reasons.append(f"存在未声明任何判分断言之用例 {len(no_assertion)} 条: {no_assertion}")
     if report.determined_total == 0:
-        return False, ["全部用例未有效测试（undetermined），拒绝放行"]
-    reasons: list[str] = []
+        return False, reasons + ["全部用例未有效测试（undetermined），拒绝放行"]
     undetermined_blockers = report.blockers_undetermined()
     if undetermined_blockers:
         reasons.append(f"blocker 未有效测试 {len(undetermined_blockers)} 条: "
@@ -943,11 +1053,20 @@ def gate_decision(report: EvalReport, baseline_rate: Optional[float] = None,
     if blocked:
         reasons.append(f"blocker 样本失败 {len(blocked)} 条: "
                        f"{[o.case.case_id for o in blocked]}")
+    failed_nonblockers = [o for o in report.outcomes
+                          if o.case_status == "failed" and o.case.severity != "blocker"]
+    if len(failed_nonblockers) > max_failed_nonblocker:
+        reasons.append(f"非 blocker 失败 {len(failed_nonblockers)} 条"
+                       f"（上限 {max_failed_nonblocker}）: "
+                       f"{[o.case.case_id for o in failed_nonblockers]}")
+    if report.success_rate < float(min_success_rate):
+        reasons.append(f"成功率 {report.success_rate:.1%} 低于最低质量线 "
+                       f"{float(min_success_rate):.1%}")
     if strict_review:
         from review import review_fingerprint
         pending: list[tuple[str, str]] = []
         for o in report.review_queue():
-            fp = review_fingerprint(o)
+            fp = review_fingerprint(o, report)
             status = (signoffs.status(o.case.case_id, fp)
                       if signoffs is not None else "pending")
             if status != "approve":
@@ -957,9 +1076,9 @@ def gate_decision(report: EvalReport, baseline_rate: Optional[float] = None,
             reasons.append(f"零漏审：{len(pending)} 条不确定用例未完成人工确认"
                            f"（未签核/已驳回）: {detail}")
     if baseline_rate is not None:
-        drop = (baseline_rate - report.success_rate) * 100
-        if drop > drop_pp:
-            reasons.append(f"成功率比基线下降 {drop:.1f}pp（> {drop_pp}pp）")
+        drop = (float(baseline_rate) - report.success_rate) * 100
+        if drop > float(drop_pp):
+            reasons.append(f"成功率比基线下降 {drop:.1f}pp（> {float(drop_pp)}pp）")
     return (len(reasons) == 0), reasons
 
 
@@ -1017,7 +1136,7 @@ def report_to_dict(report: EvalReport, gate_ok: bool | None = None,
             "flaky": o.flaky,
             "review_required": o.review_required,
             "review_reasons": o.review_reasons,
-            "review_fingerprint": (review_fingerprint(o)
+            "review_fingerprint": (review_fingerprint(o, report)
                                    if o.review_required else ""),
             "assertions": [
                 {"kind": a.kind, "ok": a.ok, "detail": a.detail,
@@ -1082,7 +1201,7 @@ def collect_failures(report: EvalReport) -> list[dict]:
     """
     out: list[dict] = []
     for o in report.outcomes:
-        if o.passed:
+        if o.case_status == "passed" and not o.flaky:
             continue
         turns = _runs_of(o)
         last = turns[-1] if turns else None
@@ -1266,12 +1385,40 @@ def _env_of(rep: dict) -> str:
     return str(rep.get("env") or fp.get("env") or "")
 
 
+def _case_status(case: dict) -> str:
+    """报告 JSON 的唯一判定源；兼容只含 passed 的旧格式。"""
+    status = case.get("case_status")
+    if status in ("passed", "failed", "undetermined"):
+        return status
+    return "passed" if case.get("passed") else "failed"
+
+
+def _stable(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _fingerprint_mismatches(old: dict, new: dict) -> list[str]:
+    """运行指纹全字段比对；旧格式两侧都缺指纹时交给 case_hash 旧规则处理。"""
+    old_fp = old.get("fingerprint") or {}
+    new_fp = new.get("fingerprint") or {}
+    if bool(old_fp) != bool(new_fp):
+        return ["fingerprint 仅一侧存在"]
+    if not old_fp and not new_fp:
+        return []
+    bad = []
+    for key in ("env", "dataset", "level", "repeat", "config_sig", "versions"):
+        if _stable(old_fp.get(key)) != _stable(new_fp.get(key)):
+            bad.append(key)
+    return bad
+
+
 def _case_diff(old_c: dict, new_c: dict) -> list[dict]:
     """单条用例的逐题变化清单。只看报告里真实存在的字段（兼容旧格式）。"""
     changes: list[dict] = []
-    if old_c.get("passed") != new_c.get("passed"):
-        changes.append({"field": "passed", "old": old_c.get("passed"),
-                        "new": new_c.get("passed")})
+    old_status, new_status = _case_status(old_c), _case_status(new_c)
+    if old_status != new_status:
+        changes.append({"field": "case_status", "old": old_status,
+                        "new": new_status})
     if "final_output" in old_c and "final_output" in new_c:
         a, b = old_c.get("final_output") or "", new_c.get("final_output") or ""
         if a != b:
@@ -1308,11 +1455,13 @@ def compare_reports(old: dict, new: dict) -> dict:
     - 逐题 diff（同一 case 的回答 / 断言 / 工具调用到底变了什么）
     - 性能 delta（改好了但慢了、贵了，同样要能看见）
 
-    四档判定复用 ReplayRunner 的阈值：
-    |Δ|≤3pp 视为噪声本次作废；Δ≥+10pp 提升可合并；Δ≤-20pp 显著下降需排查；
-    其余为保持不合并。
+    四档判定复用 ReplayRunner 的阈值，且 promote 需统计证据：
+    |Δ|≤3pp 视为噪声本次作废；Δ≥+10pp 且样本量 ≥30 且两侧 Wilson 95%CI
+    不重叠才提升可合并（样本不足 / CI 重叠一律 hold；无 determined_total
+    的旧格式报告无法计算统计量，沿用旧阈值并在 promote_stats 标注）；
+    Δ≤-20pp 显著下降需排查；其余为保持不合并。
     """
-    from replay import ReplayRunner          # 延迟导入，避免循环依赖
+    from replay import ReplayRunner, promote_stats_ok   # 延迟导入，避免循环依赖
 
     old_map = {c["id"]: c for c in old.get("cases", [])}
     new_map = {c["id"]: c for c in new.get("cases", [])}
@@ -1327,13 +1476,20 @@ def compare_reports(old: dict, new: dict) -> dict:
     missing_fingerprints = bool(common) and all(
         not old_map[cid].get("case_hash") and not new_map[cid].get("case_hash")
         for cid in common)
+    fingerprint_mismatches = _fingerprint_mismatches(old, new)
+    count_mismatch = []
+    for key in ("total", "determined_total", "undetermined_total"):
+        if key in old and key in new and old.get(key) != new.get(key):
+            count_mismatch.append(key)
     evalset_mismatch = bool(added_cases or removed_cases or changed_cases
-                            or missing_fingerprints)
+                            or missing_fingerprints or count_mismatch)
 
     newly_failing = [cid for cid in common
-                     if old_map[cid].get("passed") and not new_map[cid].get("passed")]
+                     if _case_status(old_map[cid]) == "passed"
+                     and _case_status(new_map[cid]) != "passed"]
     newly_fixed = [cid for cid in common
-                   if not old_map[cid].get("passed") and new_map[cid].get("passed")]
+                   if _case_status(old_map[cid]) == "failed"
+                   and _case_status(new_map[cid]) == "passed"]
     flaky_worse = [cid for cid in common
                    if new_map[cid].get("flaky") and not old_map[cid].get("flaky")]
     flaky_fixed = [cid for cid in common
@@ -1361,9 +1517,29 @@ def compare_reports(old: dict, new: dict) -> dict:
 
     delta = (new.get("success_rate") or 0.0) - (old.get("success_rate") or 0.0)
     rr = ReplayRunner(agent_fn=lambda s: 0.0)     # 只为复用阈值
+
+    # 统计证据：样本量（有效判定数）与两侧 Wilson 95%CI。
+    # 只有真实报告格式（带 determined_total）才做统计校验；
+    # 缺字段的旧格式/外来报告无法计算样本量，样本量记 None。
+    def _n_of(rep: dict) -> Optional[int]:
+        n = rep.get("determined_total")
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+            return None
+        return n
+    old_n, new_n = _n_of(old), _n_of(new)
+    promote_ok, promote_stats = promote_stats_ok(
+        (old.get("success_rate") or 0.0), (new.get("success_rate") or 0.0),
+        old_n, new_n, min_samples=rr.PROMOTE_MIN_SAMPLES)
+
     if env_mismatch:
         # 环境不一致时任何差值都不可信，优先于其他所有判定
         verdict = f"invalid｜环境不一致（{old_env} → {new_env}），两份报告不可比较"
+    elif fingerprint_mismatches:
+        verdict = ("invalid｜运行指纹不一致（" + ", ".join(fingerprint_mismatches)
+                   + "），两份报告不可比较")
+    elif count_mismatch:
+        verdict = ("invalid｜有效判定分母变化（" + ", ".join(count_mismatch)
+                   + "），判分能力退化不能当作质量提升")
     elif evalset_mismatch:
         why = "缺少用例定义指纹，无法确认两份报告用的是同一套评估集" if missing_fingerprints \
             else "用例新增、移除或定义变化"
@@ -1371,12 +1547,32 @@ def compare_reports(old: dict, new: dict) -> dict:
     elif abs(delta) <= rr.NOISE_BAND:
         verdict = "invalid｜噪声带内，无法归因，本次作废（复跑或加样本）"
     elif delta >= rr.PROMOTE_GAIN:
-        verdict = "promote｜提升可合并"
+        # promote 不再仅凭固定 pp 阈值：有样本量字段（determined_total）的
+        # 报告必须样本量达标且 95%CI 不重叠；样本不足 / CI 重叠一律 hold。
+        # 无样本量字段的旧格式/外来报告无法计算统计量，保持旧阈值行为
+        # （promote_stats 里记 sample_size_unknown，供审计识别）。
+        if not promote_ok:
+            reason = promote_stats.get("reason")
+            if reason == "insufficient_samples":
+                verdict = (f"hold｜样本不足（old n={old_n}, new n={new_n}，"
+                           f"各需 ≥{rr.PROMOTE_MIN_SAMPLES}），"
+                           "固定 pp 阈值在小样本上不可信，等更多证据")
+            elif reason == "ci_overlap":
+                verdict = ("hold｜提升 "
+                           f"{round(delta * 100, 1)}pp 但两侧 Wilson 95%CI 重叠"
+                           f"（old {promote_stats.get('old_ci')}, "
+                           f"new {promote_stats.get('new_ci')}），"
+                           "不能排除抽样波动，等更多证据")
+            else:
+                verdict = "promote｜提升可合并（旧格式报告无样本量字段，未做统计校验）"
+        else:
+            verdict = "promote｜提升可合并（样本量与 Wilson 95%CI 均达标）"
     elif delta <= -rr.INVESTIGATE_DROP:
         verdict = "investigate｜显著下降需排查"
     else:
         verdict = "hold｜保持不合并，等更多证据"
-    if blockers_new_fail and not (env_mismatch or evalset_mismatch):
+    if blockers_new_fail and not (env_mismatch or fingerprint_mismatches
+                                  or count_mismatch or evalset_mismatch):
         verdict = f"investigate｜显著下降需排查（blocker 新增失败: {blockers_new_fail}）"
 
     return {
@@ -1392,10 +1588,14 @@ def compare_reports(old: dict, new: dict) -> dict:
         "changed_cases": changed_cases,
         "evalset_mismatch": evalset_mismatch,
         "missing_fingerprints": missing_fingerprints,
+        "fingerprint_mismatch": bool(fingerprint_mismatches),
+        "fingerprint_mismatches": fingerprint_mismatches,
+        "count_mismatch": count_mismatch,
         "case_diffs": case_diffs,
         "perf_delta": perf_delta,
         "env_mismatch": env_mismatch,
         "old_env": old_env, "new_env": new_env,
+        "promote_stats": promote_stats,
         "verdict": verdict,
     }
 
@@ -1408,6 +1608,10 @@ def format_compare(diff: dict) -> str:
         lines.append(f"  成功率: {old_r:.1%} → {new_r:.1%} ({diff['delta_pp']:+.1f}pp)")
     if diff.get("env_mismatch"):
         lines.append(f"  ⛔ 环境不一致: {diff['old_env']} → {diff['new_env']}（结果不可比较）")
+    if diff.get("fingerprint_mismatches"):
+        lines.append(f"  ⛔ 运行指纹不一致: {diff['fingerprint_mismatches']}（结果不可比较）")
+    if diff.get("count_mismatch"):
+        lines.append(f"  ⛔ 判定分母变化: {diff['count_mismatch']}（判分能力退化）")
     for label, key in [("新增失败", "newly_failing"), ("修复", "newly_fixed"),
                        ("flaky 恶化", "flaky_worse"), ("flaky 消除", "flaky_fixed"),
                        ("新增用例", "added_cases"), ("移除用例", "removed_cases"),
@@ -1423,6 +1627,14 @@ def format_compare(diff: dict) -> str:
             lines.append(f"    {item['id']}: {fields}")
         if len(cd) > 8:
             lines.append(f"    … 另有 {len(cd) - 8} 条")
+    pd = diff.get("promote_stats") or {}
+    if pd and pd.get("sufficient_samples") is False:
+        lines.append(f"  ⚠ 统计证据不足: old n={pd.get('old_n')} / "
+                     f"new n={pd.get('new_n')}"
+                     f"（各需 ≥{pd.get('min_samples')}），promote 被降级为 hold")
+    elif pd and pd.get("ci_overlap"):
+        lines.append(f"  ⚠ Wilson 95%CI 重叠: old {pd.get('old_ci')} vs "
+                     f"new {pd.get('new_ci')}，promote 被降级为 hold")
     pd = diff.get("perf_delta") or {}
     if pd:
         label = {"avg_latency_ms": "平均耗时(ms)",

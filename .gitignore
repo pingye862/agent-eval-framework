@@ -13,10 +13,20 @@ __pycache__/
 node_modules/
 
 # 本机生成物
-webui/evalsets/*.json.tmp
 webui/coverage.html
 webui/snapshots/
 *.log
+
+# WebUI 运行时产物（第二批整改补）：失败样本 / 回灌结果 / 自动建的评估集 /
+# 唯一临时文件（原子写）/ 快照 JSONL。projects.json 是已跟踪的注册表，不忽略。
+webui/failures.json
+*.promoted.json
+webui/*.promoted.json
+webui/evalsets/*.json
+webui/evalsets/*.json.tmp
+webui/*.tmp
+webui/**/*.tmp
+webui/snapshots/*.jsonl
 
 # macOS 系统文件
 .DS_Store

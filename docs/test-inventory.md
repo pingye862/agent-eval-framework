@@ -1,8 +1,8 @@
-# 主测试套件清单（230 条）
+# 主测试套件清单
 
 > 本文件列出 `agent_eval/tests/` 下框架自身单元测试的完整清单。
 > 数据取自 `pytest --collect-only` 实测结果；每条说明依据对应测试函数的实际断言撰写。
-> 采集时间：2026-11-21　｜　测试函数 198 个（其中 8 个参数化，展开 40 条），合计 **230 条**。
+> 本清单是某次采集的快照（采集时间 2026-11-21，当时测试函数 198 个，其中 8 个参数化展开 40 条）。测试条数随提交持续变化，**实时总数以 `pytest --collect-only` 实测为准，文档不写死具体数字**。
 
 ## 口径说明
 
@@ -13,7 +13,7 @@
 复现命令：
 
 ```bash
-python3 -m pytest agent_eval/tests/ -q                     # 运行全部 230 条
+python3 -m pytest agent_eval/tests/ -q                     # 运行全部测试（条数动态，见下）
 python3 -m pytest agent_eval/tests/ --collect-only -q      # 列出全部 nodeid
 python3 -m pytest agent_eval/tests/test_harness.py -v      # 单文件逐条查看
 ```
@@ -32,7 +32,7 @@ python3 -m pytest agent_eval/tests/test_harness.py -v      # 单文件逐条查�
 | `test_evalset.py` | 9 | 0 | **9** | 用例集加载与字段校验 |
 | `test_attribution.py` | 7 | 0 | **7** | 首错定位与分层归因优先级 |
 | `test_coverage.py` | 5 | 0 | **5** | 覆盖率账本统计与审核规则 |
-| **合计** | **198** | **40** | **230** | — |
+| **合计** | 动态 | 动态 | 动态（以 `--collect-only` 实测为准） | — |
 
 ## 明细
 
@@ -289,10 +289,10 @@ python3 -m pytest agent_eval/tests/test_harness.py -v      # 单文件逐条查�
 ## 维护约定
 
 1. 新增或删除测试后，用 `python3 -m pytest agent_eval/tests/ --collect-only -q` 核对总数，并同步更新本表的概览数字、明细行与下方索引。
-2. README 与 `agent_eval/README.md` 中的测试条数以 `--collect-only` 实测值为准；历史漂移（158 → 190 → 230）已修正，勿再写死数字而不复核。
+2. README 与 `agent_eval/README.md` 及本文档一律不写死测试条数；每次增删测试后用 `--collect-only` 核对，历史漂移（158 → 190 及其后）曾因写死数字导致文档失真，现全部改为动态口径。
 3. 参数化函数新增参数时，只需更新该行的条数与参数取值，不必新增行。
 
-## 附录：完整 nodeid 索引（230 条）
+## 附录：完整 nodeid 索引（快照，条数以 `--collect-only` 实测为准）
 
 <details>
 <summary>展开查看全部用例 ID</summary>

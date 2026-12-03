@@ -4,6 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Agent 评测控制台</title>
+<!-- 服务端每次响应把 __CSP_NONCE__ 替换成随机 nonce，并同步发送同值 CSP 响应头。
+     内联 <script> 靠 nonce 放行；任何拼接出来的内联事件/脚本都执行不了。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'nonce-__CSP_NONCE__'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
 <style>
   :root {
     --bg: #f5f6f8; --card: #ffffff; --border: #e2e5ea;
@@ -34,7 +37,7 @@
   .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 4px; }
   .field label { font-size: 12px; color: var(--muted); }
-  select, input[type=number] {
+  select, input[type=number], input[type=password] {
     padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px;
     background: #fff; font-size: 13px; min-width: 220px; color: var(--text);
   }
@@ -158,6 +161,7 @@
     border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; display: none; font-size: 13px;
   }
   .err-box.show { display: block; }
+  .err-box button { margin-left: 8px; padding: 3px 10px; font-size: 12px; }
   .spin { display: inline-block; animation: rot 1s linear infinite; }
   @keyframes rot { to { transform: rotate(360deg); } }
 </style>
@@ -170,15 +174,27 @@
   </header>
 
   <div class="card">
+    <h2>会话 Token（启动日志里复制，仅存本标签页 sessionStorage）</h2>
+    <div class="row">
+      <div class="field">
+        <label>X-Agent-Eval-Token</label>
+        <input type="password" id="tokenInput" placeholder="粘贴 python3 webui/server.py 启动时打印的 Token" autocomplete="off">
+      </div>
+      <button class="btn-primary" data-action="connect">连接控制台</button>
+      <span class="mini" id="tokenMsg">非 GET 与所有 API 请求都会校验该 Token</span>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>测试配置</h2>
     <div class="row">
       <div class="field">
         <label>评估集</label>
-        <select id="evalset"></select>
+        <select id="evalset" data-change="evalset"></select>
       </div>
       <div class="field">
         <label>被测对象（适配器）</label>
-        <select id="adapter"></select>
+        <select id="adapter" data-change="adapter"></select>
       </div>
       <div class="field">
         <label>基线成功率</label>
@@ -205,10 +221,10 @@
       <label class="toggle" id="fixedWrap" style="display:none">
         <input type="checkbox" id="fixed"> 修复缺陷后跑（红→绿演示）
       </label>
-      <button class="btn-ghost" id="healthBtn" style="display:none">检测服务连通</button>
-      <button class="btn-primary" id="runBtn">运行测试</button>
-      <button class="btn-ghost" id="copyBtn" style="display:none">复制文本报告</button>
-      <button class="btn-ghost" id="covBtn">生成覆盖审计报告</button>
+      <button class="btn-ghost" id="healthBtn" data-action="health" style="display:none">检测服务连通</button>
+      <button class="btn-primary" id="runBtn" data-action="run">运行测试</button>
+      <button class="btn-ghost" id="copyBtn" data-action="copy" style="display:none">复制文本报告</button>
+      <button class="btn-ghost" id="covBtn" data-action="coverage">生成覆盖审计报告</button>
       <span id="judgeHint" class="mini" style="align-self:center"></span>
     </div>
   </div>
@@ -216,7 +232,7 @@
   <div class="err-box" id="errBox"></div>
 
   <div class="card">
-    <h2 class="clickable" onclick="toggleMgmt()">➕ 自定义项目 <span id="mgmtCount" style="font-weight:400"></span><span id="mgmtArrow" style="float:right;color:var(--muted)">▸</span></h2>
+    <h2 class="clickable" data-action="toggle-mgmt">➕ 自定义项目 <span id="mgmtCount" style="font-weight:400"></span><span id="mgmtArrow" style="float:right;color:var(--muted)">▸</span></h2>
     <div id="mgmtBody" style="display:none">
       <div id="projList"></div>
       <div style="border-top:1px solid var(--border);margin:12px 0;padding-top:12px">
@@ -224,9 +240,9 @@
         <div class="field"><label>项目名（唯一，用于下拉显示）</label><input type="text" id="p_name" placeholder="my-agent"></div>
         <div class="field"><label>评估集 JSON 路径（可留空 = 自动创建空评估集）</label><input type="text" id="p_evalset" placeholder="留空则建到 webui/evalsets/项目名.json"></div>
         <div class="field"><label>接入类型</label>
-          <select id="p_type" onchange="onTypeChange()">
+          <select id="p_type" data-change="type">
             <option value="http">HTTP 服务（配置驱动，推荐）</option>
-            <option value="python">Python 适配器类（进程内）</option>
+            <option value="python">Python 适配器类（进程内，仅限 webui/adapters/）</option>
           </select></div>
         <div class="field" id="f_url"><label>聊天接口 URL</label><input type="text" id="p_url" placeholder="http://127.0.0.1:9000/api/chat"></div>
         <div class="field" id="f_health"><label>探活 URL（可选）</label><input type="text" id="p_health" placeholder="http://127.0.0.1:9000/health"></div>
@@ -235,25 +251,25 @@
         <div class="field" id="f_final"><label>回答字段点路径（逗号分隔=兜底顺序）</label><input type="text" id="p_final" placeholder="data.answer, result.summary"></div>
         <div class="field" id="f_tools"><label>工具轨迹点路径（数组，可空）</label><input type="text" id="p_tools" placeholder="data.tool_calls"></div>
         <div class="field" id="f_versions"><label>版本四要素映射 JSON（可空）</label><input type="text" id="p_versions" placeholder='{"model": "data.model"}'></div>
-        <div class="field" id="f_file" style="display:none"><label>适配器 .py 文件路径</label><input type="text" id="p_file" placeholder="/path/to/adapter.py"></div>
+        <div class="field" id="f_file" style="display:none"><label>适配器 .py 路径（限 webui/adapters/ 目录）</label><input type="text" id="p_file" placeholder="webui/adapters/adapter.py"></div>
         <div class="field" id="f_class" style="display:none"><label>类名（AgentAdapter 子类）</label><input type="text" id="p_class" placeholder="MyAdapter"></div>
       </div>
-      <button class="btn-primary" id="addBtn" onclick="addProject()" style="margin-top:10px">保存并校验</button>
+      <button class="btn-primary" id="addBtn" data-action="add-project" style="margin-top:10px">保存并校验</button>
       <div class="mgmt-msg" id="mgmtMsg"></div>
       </div>
     </div>
   </div>
 
   <div class="card">
-    <h2 class="clickable" onclick="toggleCases()">📝 用例维护（评估集增删改查）<span id="caseArrow" style="float:right;color:var(--muted)">▸</span></h2>
+    <h2 class="clickable" data-action="toggle-cases">📝 用例维护（评估集增删改查）<span id="caseArrow" style="float:right;color:var(--muted)">▸</span></h2>
     <div id="caseBody" style="display:none">
       <div class="row" style="margin-bottom:10px">
         <div class="field">
           <label>选择评估集（改动直接写回 JSON 文件，改完即可跑批）</label>
-          <select id="caseEvalset" style="min-width:340px" onchange="loadCases()"></select>
+          <select id="caseEvalset" data-change="case-evalset" style="min-width:340px"></select>
         </div>
-        <button class="btn-ghost" onclick="loadCases()">刷新列表</button>
-        <button class="btn-primary" onclick="openCaseForm(null)">➕ 新增用例</button>
+        <button class="btn-ghost" data-action="load-cases">刷新列表</button>
+        <button class="btn-primary" data-action="new-case">➕ 新增用例</button>
       </div>
       <div class="mgmt-msg" id="caseMsg"></div>
 
@@ -294,8 +310,8 @@
             <textarea id="c_grounded" rows="2" placeholder='{"min_values": 2, "sources": ["tool_results", "retrieved"]}'></textarea></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:10px">
-          <button class="btn-primary" id="caseSaveBtn" onclick="saveCase()">保存用例</button>
-          <button class="btn-ghost" onclick="closeCaseForm()">取消</button>
+          <button class="btn-primary" id="caseSaveBtn" data-action="save-case">保存用例</button>
+          <button class="btn-ghost" data-action="close-case">取消</button>
           <span class="mini" style="align-self:center">state_after 支持三种条目：{path,value} 精确相等 / {path,min_length} 长度下限 / {path} 非空</span>
         </div>
       </div>
@@ -337,7 +353,7 @@
     </div>
     <div id="failList"></div>
     <div style="margin-top:10px;display:flex;gap:10px;align-items:center">
-      <button class="btn-primary" id="promoteBtn" onclick="promoteFailures()">回灌到评估集</button>
+      <button class="btn-primary" id="promoteBtn" data-action="promote">回灌到评估集</button>
       <label class="toggle" style="display:flex">
         <input type="checkbox" id="overwriteFail"> 原地覆盖（默认另存 .promoted.json，更安全）
       </label>
@@ -361,36 +377,79 @@
   </div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
+'use strict';
 const $ = id => document.getElementById(id);
-let META = null, LAST = null, OPEN = new Set(), PROJECTS = [];
+let META = null, LAST = null, OPEN = new Set(), PROJECTS = [], CASE_CACHE = [];
+const TOKEN_KEY = 'agentEvalWebuiToken';
+let TOKEN = '';
+try { TOKEN = sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { TOKEN = ''; }
+$('tokenInput').value = TOKEN;
 
-async function api(path, opts) {
-  const r = await fetch(path, opts);
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error || r.statusText);
-  return j;
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
+  ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const pct = v => (v * 100).toFixed(1) + '%';
+const sevClass = s => ['blocker', 'major', 'minor'].includes(s) ? s : 'minor';
+
+function setToken(v) {
+  TOKEN = String(v || '').trim();
+  try { sessionStorage.setItem(TOKEN_KEY, TOKEN); } catch (e) { /* 隐私模式忽略 */ }
+  $('tokenInput').value = TOKEN;
+}
+
+function api(path, opts) {
+  const init = Object.assign({}, opts || {});
+  const headers = new Headers(init.headers || {});
+  if (TOKEN) headers.set('X-Agent-Eval-Token', TOKEN);
+  init.headers = headers;
+  return fetch(path, init).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return j;
+  });
+}
+
+/* 错误条用 DOM 构建：不再有伪协议链接 / innerHTML 拼接 */
+function showErr(msg) {
+  const box = $('errBox');
+  box.replaceChildren();
+  const span = document.createElement('span');
+  span.textContent = '✗ ' + msg + ' ';
+  const btn = document.createElement('button');
+  btn.className = 'btn-ghost';
+  btn.dataset.action = 'connect';
+  btn.textContent = '重试连接';
+  box.append(span, btn);
+  box.className = 'err-box show';
 }
 
 async function init() {
+  if (!TOKEN) {
+    showErr('请先在上方填入服务启动时打印的会话 Token，再点「连接控制台」。');
+    return;
+  }
   try {
     META = await api('/api/meta');
-    PROJECTS = (await api('/api/projects')).projects;
+    PROJECTS = (await api('/api/projects')).projects || [];
   } catch (e) {
-    $('errBox').innerHTML = '✗ 控制台后端未就绪（' + esc(e.message) +
-      '）。请确认服务已启动：python3 webui/server.py，然后 <a href="javascript:init()" style="color:var(--blue)">点此重试</a>';
-    $('errBox').className = 'err-box show';
+    showErr('控制台后端未就绪或 Token 无效（' + e.message +
+            '）。请确认服务已启动：python3 webui/server.py');
     return;
   }
   $('errBox').className = 'err-box';
+  $('errBox').replaceChildren();
+  $('tokenMsg').textContent = '✓ 已连接（Token 仅保存在本标签页）';
   rebuildSelects();
   onEvalsetChange();
-  $('evalset').onchange = onEvalsetChange;
-  $('runBtn').onclick = run;
-  $('healthBtn').onclick = checkHealth;
-  $('copyBtn').onclick = copyReport;
-  $('covBtn').onclick = genCoverage;
   renderProjects();
+  updateJudgeHint();
+}
+
+function updateJudgeHint() {
+  const j = (META && META.judge) || {};
+  $('judgeHint').textContent = j.configured
+    ? `LLM judge 已配置（${j.model || '未指定模型'}）`
+    : 'LLM judge 未配置（L1/L2 语义判分将跳过）';
 }
 
 async function genCoverage() {
@@ -412,10 +471,10 @@ async function genCoverage() {
 function rebuildSelects(keep) {
   const es = $('evalset');
   const cur = keep !== undefined ? keep : es.value;
-  es.innerHTML = '';
+  es.replaceChildren();
   const ce = $('caseEvalset');
   const curPath = ce.value;
-  ce.innerHTML = '';
+  ce.replaceChildren();
   for (const [k, v] of Object.entries(META.evalsets)) {
     const n = v.cases >= 0 ? v.cases : '?';
     es.add(new Option(`${v.label} — ${n} 条`, k));
@@ -427,12 +486,9 @@ function rebuildSelects(keep) {
 
 async function refreshMeta(keep) {
   META = await api('/api/meta');
-  PROJECTS = (await api('/api/projects')).projects;
+  PROJECTS = (await api('/api/projects')).projects || [];
   rebuildSelects(keep);
-  const j = META.judge || {};
-  $('judgeHint').textContent = j.configured
-    ? `LLM judge 已配置（${j.model || '未指定模型'}）`
-    : 'LLM judge 未配置（L1/L2 语义判分将跳过）';
+  updateJudgeHint();
 }
 
 /* ---------- 用例维护（评估集增删改查） ---------- */
@@ -477,22 +533,54 @@ async function loadCases() {
   } catch (e) { cMsg('✗ ' + e.message, false); }
 }
 
+/* 渲染全部走 createElement + textContent；id 只进 data-*，不拼进内联事件 */
 function renderCases(cases) {
-  $('caseEmpty').textContent = cases.length
+  CASE_CACHE = Array.isArray(cases) ? cases : [];
+  const tbody = $('caseTbody');
+  tbody.replaceChildren();
+  $('caseEmpty').textContent = CASE_CACHE.length
     ? '' : '该评估集还没有用例，点「➕ 新增用例」开始添加';
-  $('caseEmpty').style.display = cases.length ? 'none' : 'block';
-  $('caseTbl').style.display = cases.length ? 'table' : 'none';
-  $('caseTbody').innerHTML = cases.map(c => `<tr>
-    <td><b>${esc(c.id)}</b></td>
-    <td><span class="badge ${esc(c.severity)}">${esc(c.severity)}</span></td>
-    <td class="mini">${esc(c.route || '—')}</td>
-    <td class="case-q" title="${esc(c.query)}">${esc(c.query)}</td>
-    <td class="mini">${esc(caseSummary(c))}</td>
-    <td>
-      <button class="act-btn" onclick='openCaseForm(${JSON.stringify(c).replace(/'/g, "&#39;")})'>编辑</button>
-      <button class="act-btn del" onclick="delCase('${esc(c.id)}')">删除</button>
-    </td>
-  </tr>`).join('');
+  $('caseEmpty').style.display = CASE_CACHE.length ? 'none' : 'block';
+  $('caseTbl').style.display = CASE_CACHE.length ? 'table' : 'none';
+  for (const c of CASE_CACHE) {
+    const tr = document.createElement('tr');
+    const td = (cls, text, bold) => {
+      const cell = document.createElement('td');
+      if (cls) cell.className = cls;
+      if (bold) {
+        const b = document.createElement('b');
+        b.textContent = String(text == null ? '' : text);
+        cell.append(b);
+      } else {
+        cell.textContent = String(text == null ? '' : text);
+      }
+      return cell;
+    };
+    const idCell = td('', c.id, true);
+    const sevCell = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + sevClass(c.severity);
+    badge.textContent = String(c.severity == null ? '' : c.severity);
+    sevCell.append(badge);
+    const routeCell = td('mini', c.route || '—');
+    const queryCell = td('case-q', c.query);
+    queryCell.title = String(c.query == null ? '' : c.query);
+    const summaryCell = td('mini', caseSummary(c));
+    const actCell = document.createElement('td');
+    const edit = document.createElement('button');
+    edit.className = 'act-btn';
+    edit.dataset.action = 'edit-case';
+    edit.dataset.id = String(c.id == null ? '' : c.id);
+    edit.textContent = '编辑';
+    const del = document.createElement('button');
+    del.className = 'act-btn del';
+    del.dataset.action = 'del-case';
+    del.dataset.id = String(c.id == null ? '' : c.id);
+    del.textContent = '删除';
+    actCell.append(edit, document.createTextNode(' '), del);
+    tr.append(idCell, sevCell, routeCell, queryCell, summaryCell, actCell);
+    tbody.append(tr);
+  }
 }
 
 let EDIT_RAW = null;   // 编辑时保留原用例全部字段（含表单未暴露的 context_overrides / persona 等）
@@ -529,7 +617,7 @@ function closeCaseForm() { $('caseFormWrap').style.display = 'none'; }
 function parseState(text) {
   const t = text.trim();
   if (!t) return [];
-  const arr = JSON.parse(t);                     // 抛错由上层提示
+  const arr = JSON.parse(t);
   if (!Array.isArray(arr)) throw new Error('state_after 必须是 JSON 数组');
   for (const it of arr)
     if (!it || typeof it !== 'object' || !it.path)
@@ -540,7 +628,7 @@ function parseState(text) {
 function parseTurns(text) {
   const t = text.trim();
   if (!t) return [];
-  const arr = JSON.parse(t);                     // 抛错由上层提示
+  const arr = JSON.parse(t);
   if (!Array.isArray(arr)) throw new Error('turns 必须是 JSON 数组');
   for (const it of arr)
     if (!it || typeof it !== 'object' || !(it.query || '').trim())
@@ -551,7 +639,7 @@ function parseTurns(text) {
 function parseJsonField(text, label, kind) {
   const t = text.trim();
   if (!t) return kind === 'array' ? [] : {};
-  const v = JSON.parse(t);                       // 抛错由上层提示
+  const v = JSON.parse(t);
   const ok = kind === 'array' ? Array.isArray(v)
                               : (v && typeof v === 'object' && !Array.isArray(v));
   if (!ok) throw new Error(`${label} 必须是 JSON ${kind === 'array' ? '数组' : '对象'}`);
@@ -572,7 +660,7 @@ async function saveCase() {
   catch (e) { return cMsg('✗ output_grounded_in 格式错误: ' + e.message, false); }
   const judge = $('c_judge').value.split('\n').map(s => s.trim()).filter(Boolean);
   const c = {
-    ...(EDIT_RAW || {}),          // 未知字段原样保留，编辑不再静默丢数据
+    ...(EDIT_RAW || {}),
     id: $('c_id').value.trim(),
     query: $('c_query').value.trim(),
     severity: $('c_sev').value,
@@ -601,7 +689,7 @@ async function saveCase() {
     cMsg(`✅ 已${editId ? '更新' : '新增'}「${r.id}」，当前评估集共 ${r.total} 条`, true);
     closeCaseForm();
     await loadCases();
-    await refreshMeta();                        // 同步跑批下拉的用例数
+    await refreshMeta();
   } catch (e) { cMsg('✗ ' + e.message, false); }
   btn.disabled = false;
 }
@@ -673,17 +761,35 @@ async function delProject(name) {
   renderProjects();
 }
 
+/* 项目名 / 类型 / 描述全部 textContent，删除按钮只带 data-*，杜绝存储型 XSS */
 function renderProjects() {
   const el = $('projList');
+  el.replaceChildren();
   $('mgmtCount').textContent = PROJECTS.length ? `（${PROJECTS.length} 个）` : '（暂无，添加后接入新项目无需改代码）';
-  el.innerHTML = PROJECTS.length ? '' : '<div style="color:var(--muted);font-size:12.5px;margin-bottom:8px">还没有自定义项目。填下面的表单即可接入：HTTP 服务填接口地址 + 响应字段映射；进程内 Agent 指向一个 adapter.py。</div>';
+  if (!PROJECTS.length) {
+    const hint = document.createElement('div');
+    hint.style.cssText = 'color:var(--muted);font-size:12.5px;margin-bottom:8px';
+    hint.textContent = '还没有自定义项目。填下面的表单即可接入：HTTP 服务填接口地址 + 响应字段映射；进程内 Agent 请把 .py 放进 webui/adapters/ 目录。';
+    el.append(hint);
+    return;
+  }
   for (const p of PROJECTS) {
-    el.insertAdjacentHTML('beforeend', `<div class="proj-item">
-      <span class="nm">${esc(p.name)}</span>
-      <span class="badge ${p.adapter_type === 'http' ? 'minor' : 'major'}">${p.adapter_type}</span>
-      <span class="meta2">${p.cases} 条用例 · ${esc(p.adapter_desc || '')} · ${p.added_at || ''}</span>
-      <button onclick="delProject('${esc(p.name)}')">删除</button>
-    </div>`);
+    const row = document.createElement('div');
+    row.className = 'proj-item';
+    const nm = document.createElement('span');
+    nm.className = 'nm'; nm.textContent = String(p.name == null ? '' : p.name);
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + (p.adapter_type === 'http' ? 'minor' : 'major');
+    badge.textContent = String(p.adapter_type == null ? '' : p.adapter_type);
+    const meta = document.createElement('span');
+    meta.className = 'meta2';
+    meta.textContent = `${p.cases} 条用例 · ${p.adapter_desc || ''} · ${p.added_at || ''}`;
+    const btn = document.createElement('button');
+    btn.dataset.action = 'del-project';
+    btn.dataset.name = String(p.name == null ? '' : p.name);
+    btn.textContent = '删除';
+    row.append(nm, badge, meta, btn);
+    el.append(row);
   }
 }
 
@@ -691,14 +797,15 @@ function renderProjects() {
 
 function onEvalsetChange() {
   const meta = META.evalsets[$('evalset').value];
+  if (!meta) return;
   const ad = $('adapter');
-  ad.innerHTML = '';
-  for (const k of meta.adapters) ad.add(new Option(META.adapters[k].label, k));
-  ad.disabled = meta.adapters.length === 1;   // 自定义项目一对一，锁定即可
-  ad.onchange = onAdapterChange;
-  // 数据集分层下拉：按当前评估集实际标签动态生成
+  ad.replaceChildren();
+  for (const k of meta.adapters) {
+    if (META.adapters[k]) ad.add(new Option(META.adapters[k].label, k));
+  }
+  ad.disabled = meta.adapters.length === 1;
   const ds = $('dataset'), prev = ds.value;
-  ds.innerHTML = '<option value="">全部数据集</option>';
+  ds.replaceChildren(new Option('全部数据集', ''));
   for (const [label, n] of Object.entries(meta.datasets || {}).sort())
     ds.add(new Option(`${label} — ${n} 条`, label));
   if (prev && [...ds.options].some(o => o.value === prev)) ds.value = prev;
@@ -725,8 +832,10 @@ async function checkHealth() {
 
 async function run() {
   const btn = $('runBtn');
-  btn.disabled = true; btn.innerHTML = '<span class="spin">◌</span> 运行中…';
+  btn.disabled = true; btn.textContent = '◌ 运行中…';
   $('errBox').className = 'err-box';
+  const raw = parseFloat($('baseline').value);
+  const baseline = Number.isFinite(raw) ? raw : 1.0;
   try {
     LAST = await api('/api/run', {
       method: 'POST',
@@ -735,7 +844,7 @@ async function run() {
         evalset: $('evalset').value,
         adapter: $('adapter').value,
         fixed: $('fixed').checked,
-        baseline: parseFloat($('baseline').value),
+        baseline: baseline,
         level: $('level').value,
         dataset: $('dataset').value || null,
         env: $('env').value.trim() || null,
@@ -752,7 +861,6 @@ async function run() {
 }
 
 function render(r) {
-  // 门禁横幅
   const b = $('banner');
   b.className = 'banner show ' + (r.gate_ok ? 'pass' : 'block');
   $('bannerIcon').textContent = r.gate_ok ? '✅' : '⛔';
@@ -770,14 +878,13 @@ function render(r) {
     extras.push(`未定 ${undetermined} 条（未有效测试，不计入通过率）`);
   if (sm && (sm.judged || sm.skipped))
     extras.push(`P2 语义：实判 ${sm.judged} / 失败 ${sm.failed} / 转人工 ${sm.need_review} / 跳过 ${sm.skipped}`);
+  if (Array.isArray(r.warnings)) extras.push(...r.warnings);
   $('bannerExtra').textContent = extras.join(' ｜ ');
   $('bannerExtra').style.display = extras.length ? 'block' : 'none';
 
-  // 统计卡
   $('stats').className = 'stats show';
   $('stRate').textContent = pct(r.success_rate);
   $('stRate').className = 'num ' + (r.success_rate >= r.baseline ? 'green' : 'red');
-  // 分母用有效判定数：未测过的用例不能显示成「已通过 / 总数」
   const determined = r.determined_total === undefined ? r.total : r.determined_total;
   $('stPassed').textContent = `${r.passed} / ${determined}`;
   const bf = r.blockers_failed.length;
@@ -787,49 +894,50 @@ function render(r) {
     : (bu ? `${bf} 失败 + ${bu} 未测 ⛔` : `${bf} ⛔`);
   $('stBlocker').className = 'num ' + (blocked === 0 ? 'green' : 'red');
 
-  // 版本四要素
+  /* 版本 / 指纹用 DOM 构建，不再把报告内容拼进 innerHTML */
+  const vi = $('verinfo');
+  vi.replaceChildren();
   const v = r.versions;
   if (v && Object.keys(v).length) {
-    $('verinfo').className = 'verinfo show';
-    $('verinfo').innerHTML = '本次运行版本四要素：' +
-      Object.entries(v).map(([k, val]) => `<code>${k}: ${esc(String(val))}</code>`).join('');
-  } else { $('verinfo').className = 'verinfo'; }
+    vi.className = 'verinfo show';
+    vi.append(document.createTextNode('本次运行版本四要素：'));
+    for (const [k, val] of Object.entries(v)) {
+      const code = document.createElement('code');
+      code.textContent = k + ': ' + String(val);
+      vi.append(code);
+    }
+  } else { vi.className = 'verinfo'; }
 
-  // 运行指纹 + 性能指标
+  const fi = $('fpinfo');
+  fi.replaceChildren();
+  const bits = [];
   const fp = r.fingerprint, pf = r.perf;
-  const fpBits = [];
   if (fp) {
-    $('fpinfo').className = 'verinfo show';
-    fpBits.push(`run_id <code>${esc(fp.run_id)}</code>`);
-    fpBits.push(`env <code>${esc(fp.env)}</code>`);
-    fpBits.push(`dataset <code>${esc(fp.dataset)}</code>`);
-    fpBits.push(`config <code>${esc(fp.config_sig)}</code>`);
+    bits.push(['run_id', fp.run_id], ['env', fp.env],
+              ['dataset', fp.dataset], ['config', fp.config_sig]);
   }
   if (pf) {
-    if (pf.avg_latency_ms != null) fpBits.push(`平均耗时 <code>${pf.avg_latency_ms}ms</code>`);
-    if (pf.total_tokens != null) fpBits.push(`Token <code>${pf.total_tokens}</code>`);
+    if (pf.avg_latency_ms != null) bits.push(['平均耗时', pf.avg_latency_ms + 'ms']);
+    if (pf.total_tokens != null) bits.push(['Token', pf.total_tokens]);
   }
-  $('fpinfo').innerHTML = fpBits.length ? '运行指纹：' + fpBits.join(' ｜ ') : '';
+  if (bits.length) {
+    fi.className = 'verinfo show';
+    fi.append(document.createTextNode('运行指纹：'));
+    bits.forEach(([label, value], idx) => {
+      if (idx) fi.append(document.createTextNode(' ｜ '));
+      fi.append(document.createTextNode(label + ' '));
+      const code = document.createElement('code');
+      code.textContent = String(value);
+      fi.append(code);
+    });
+  } else { fi.className = 'verinfo'; }
 
-  // 失败样本回流
   renderFailures(r);
 
-  // 表格
   $('empty').style.display = 'none';
   $('tbl').style.display = 'table';
   OPEN.clear();
   $('tbody').innerHTML = r.cases.map((c, i) => caseRow(c, i)).join('');
-  document.querySelectorAll('tr.case-row').forEach(tr => {
-    tr.onclick = () => {
-      const i = tr.dataset.i;
-      const det = $('det-' + i);
-      if (OPEN.has(i)) { OPEN.delete(i); det.remove(); }
-      else {
-        OPEN.add(i);
-        tr.insertAdjacentHTML('afterend', detailRow(LAST.cases[i], i));
-      }
-    };
-  });
 }
 
 function caseRow(c, i) {
@@ -837,10 +945,10 @@ function caseRow(c, i) {
   const na = acted.length, np = acted.filter(a => a.ok).length;
   const idle = c.assertions.length - acted.length;
   const idleTxt = idle ? ` · ${idle} 未判` : '';
-  return `<tr class="case-row" data-i="${i}">
+  return `<tr class="case-row" data-action="toggle-detail" data-i="${i}">
     <td><span class="dot ${c.passed ? 'pass' : 'fail'}"></span></td>
     <td><b>${esc(c.id)}</b></td>
-    <td><span class="badge ${c.severity}">${c.severity}</span></td>
+    <td><span class="badge ${sevClass(c.severity)}">${esc(c.severity)}</span></td>
     <td>${esc(c.query)}</td>
     <td style="color:${c.passed ? 'var(--green)' : 'var(--red)'}">${np}/${na} 通过${idleTxt}</td>
     <td class="attr ${c.passed ? '' : 'fail'}">${c.passed ? '—' : esc(attributionLabel(c.attribution))}</td>
@@ -863,14 +971,15 @@ function detailRow(c, i) {
        （${esc(c.first_error.target)}）· 主归因层：${esc(attributionLabel(c.first_error.layer))}
        <br>${esc(c.first_error.detail)}</div>`
     : '';
-  return `<tr class="detail-row"><td colspan="6">
+  const tools = (c.tool_calls || []).join(' → ');
+  return `<tr class="detail-row" id="det-${i}"><td colspan="6">
     <div class="detail-section"><div class="h">断言明细（按执行顺序，短路式）</div>
       <ul class="assert-list">${asserts}</ul></div>
     ${fe}
     <div class="detail-section"><div class="h">Agent 输出</div>
       <div class="output-box">${esc(c.final_output || '(空)')}</div></div>
     <div class="detail-section"><div class="h">工具调用轨迹</div>
-      <div class="output-box">${c.tool_calls.length ? esc(c.tool_calls.join(' → ')) : '(无工具调用)'}</div></div>
+      <div class="output-box">${tools ? esc(tools) : '(无工具调用)'}</div></div>
   </td></tr>`;
 }
 
@@ -886,22 +995,24 @@ function renderFailures(r) {
   card.style.display = 'block';
   $('failCount').textContent = `（${list.length} 条待确认）`;
   $('failMsg').textContent = '';
-  $('failList').innerHTML = list.map((f, i) => `
+  $('failList').innerHTML = list.map(f => {
+    const suggested = f.suggested_case || {};
+    const crit = (suggested.judge_criteria || []).join(' / ').slice(0, 180);
+    const failed = (f.failed_assertions || []).map(a => `[${a.kind}] ${a.detail}`)
+                   .join('；').slice(0, 220);
+    return `
     <div class="detail-section" style="margin:6px 0;padding:8px 10px;border:1px solid var(--border);border-radius:8px">
       <label style="display:flex;gap:8px;align-items:baseline;cursor:pointer">
         <input type="checkbox" class="fail-pick" data-id="${esc(f.case_id)}" checked>
         <b>${esc(f.case_id)}</b>
-        <span class="badge ${esc(f.severity)}">${esc(f.severity)}</span>
+        <span class="badge ${sevClass(f.severity)}">${esc(f.severity)}</span>
         <span class="mini">主归因 ${esc(f.attribution || '—')}</span>
       </label>
       <div class="mini" style="margin:4px 0 0 22px">${esc(f.query)}</div>
-      <div class="mini" style="margin:4px 0 0 22px;color:var(--red)">
-        ${esc((f.failed_assertions || []).map(a => `[${a.kind}] ${a.detail}`).join('；').slice(0, 220))}
-      </div>
-      <div class="mini" style="margin:4px 0 0 22px">
-        建议标准：${esc((f.suggested_case.judge_criteria || []).join(' / ').slice(0, 180)) || '（无）'}
-      </div>
-    </div>`).join('');
+      <div class="mini" style="margin:4px 0 0 22px;color:var(--red)">${esc(failed)}</div>
+      <div class="mini" style="margin:4px 0 0 22px">建议标准：${esc(crit) || '（无）'}</div>
+    </div>`;
+  }).join('');
 }
 
 async function promoteFailures() {
@@ -930,9 +1041,62 @@ function copyReport() {
   });
 }
 
-const pct = v => (v * 100).toFixed(1) + '%';
-const esc = s => String(s).replace(/[&<>"']/g,
-  ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+/* ---------- 事件委托：所有交互靠 data-action / data-change，无内联事件 ---------- */
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const act = el.dataset.action;
+  switch (act) {
+    case 'connect': setToken($('tokenInput').value); init(); break;
+    case 'toggle-mgmt': toggleMgmt(); break;
+    case 'toggle-cases': toggleCases(); break;
+    case 'add-project': addProject(); break;
+    case 'save-case': saveCase(); break;
+    case 'close-case': closeCaseForm(); break;
+    case 'load-cases': loadCases(); break;
+    case 'new-case': openCaseForm(null); break;
+    case 'promote': promoteFailures(); break;
+    case 'run': run(); break;
+    case 'health': checkHealth(); break;
+    case 'copy': copyReport(); break;
+    case 'coverage': genCoverage(); break;
+    case 'edit-case': {
+      const c = CASE_CACHE.find(x => String(x.id) === el.dataset.id);
+      if (c) openCaseForm(c);
+      break;
+    }
+    case 'del-case': delCase(el.dataset.id); break;
+    case 'del-project': delProject(el.dataset.name); break;
+    case 'toggle-detail': {
+      const tr = el.closest('tr.case-row');
+      if (!tr) break;
+      const i = tr.dataset.i;
+      const det = $('det-' + i);
+      if (OPEN.has(i)) { OPEN.delete(i); if (det) det.remove(); }
+      else {
+        const c = LAST && LAST.cases[Number(i)];
+        if (!c) break;
+        OPEN.add(i);
+        tr.insertAdjacentHTML('afterend', detailRow(c, i));
+      }
+      break;
+    }
+    default: break;
+  }
+});
+
+document.addEventListener('change', e => {
+  const el = e.target.closest('[data-change]');
+  if (!el) return;
+  switch (el.dataset.change) {
+    case 'evalset': onEvalsetChange(); break;
+    case 'adapter': onAdapterChange(); break;
+    case 'case-evalset': loadCases(); break;
+    case 'type': onTypeChange(); break;
+    default: break;
+  }
+});
 
 init();
 </script>

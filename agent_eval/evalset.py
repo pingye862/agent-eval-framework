@@ -19,6 +19,21 @@ _LIST_FIELDS = ("state_after", "judge_criteria", "tool_result_used")
 RECOMMENDED_DATASETS = ("smoke", "regression", "baseline")
 # 多轮对话：turns 是第 2 轮起的后续轮次（第 1 轮即 case.query），每轮可带自己的断言
 TURN_KEYS = {"query", "response_contains", "must_call", "must_not_call"}
+# 至少具备其中一项，才算「这条用例真的能判分」。no_error 只是结构占位，不算断言。
+CASE_ASSERTION_KEYS = ("must_call", "must_not_call", "response_contains",
+                       "state_after", "judge_criteria", "tool_result_used",
+                       "output_grounded_in")
+TURN_ASSERTION_KEYS = ("must_call", "must_not_call", "response_contains")
+
+
+def _has_assertion_spec(item: dict) -> bool:
+    """用例至少声明一条可判定断言；多轮轮次级断言也算。"""
+    if any(item.get(k) for k in CASE_ASSERTION_KEYS):
+        return True
+    for turn in item.get("turns") or []:
+        if isinstance(turn, dict) and any(turn.get(k) for k in TURN_ASSERTION_KEYS):
+            return True
+    return False
 
 
 def _validate_assertions(location: str, spec: dict) -> None:
@@ -114,6 +129,9 @@ def _validate_item(path: str | Path, i: int, item: dict) -> None:
             if not isinstance(tq, str) or not tq.strip():
                 raise ValueError(f"{path} 第 {i} 条 turns[{j}] 缺少非空 query")
             _validate_assertions(f"{path} 第 {i} 条 turns[{j}].", t)
+    if not _has_assertion_spec(item):
+        raise ValueError(f"{path} 第 {i} 条没有任何有效判分断言"
+                         "（至少声明一个 P1 断言、judge_criteria 或轮次级断言）")
 
 
 @dataclass

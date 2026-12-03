@@ -50,6 +50,10 @@ class EvidenceAdapter(AgentAdapter):
 def _case(cid="c1", **kw):
     query = kw.pop("query", "q")
     severity = kw.pop("severity", "major")
+    if not any(k in kw for k in ("must_call", "must_not_call", "response_contains",
+                                 "state_after", "judge_criteria", "tool_result_used",
+                                 "output_grounded_in", "turns")):
+        kw["must_not_call"] = [{"tool": "__never__"}]
     return EvalCase(case_id=cid, query=query, severity=severity, **kw)
 
 
@@ -162,8 +166,9 @@ def test_tool_result_used_catches_case_b():
 def test_tool_result_used_skipped_when_adapter_reports_nothing():
     """渐进接入红线：不可观测 ≠ Agent 做错了。"""
     a = EvidenceAdapter(output="随便", tools=[ToolCallRecord("query_price")])
-    r = BatchRunner(a).run_case(
-        _case(tool_result_used=[{"tool": "query_price"}]))
+    r = BatchRunner(a).run_case(_case(
+        must_not_call=[{"tool": "__never__"}],
+        tool_result_used=[{"tool": "query_price"}]))
     assert r.passed
     gr = [x for x in r.assertions if x.kind == "tool_result_used"][0]
     assert gr.result_status() == "skipped" and "未上报返回值" in gr.detail
@@ -206,8 +211,9 @@ def test_output_grounded_in_supports_retrieved_and_explicit_values():
 
 
 def test_output_grounded_in_skipped_without_any_evidence():
-    r = BatchRunner(EvidenceAdapter(output="无证据")).run_case(
-        _case(output_grounded_in={"min_values": 1}))
+    r = BatchRunner(EvidenceAdapter(output="无证据")).run_case(_case(
+        must_not_call=[{"tool": "__never__"}],
+        output_grounded_in={"min_values": 1}))
     assert r.passed
     assert [x.result_status() for x in r.assertions
             if x.kind == "output_grounded_in"] == ["skipped"]
@@ -228,9 +234,12 @@ def test_grounding_assertion_layer_is_trajectory():
 def test_load_evalset_dataset_filter(tmp_path):
     p = tmp_path / "e.json"
     p.write_text(json.dumps([
-        {"id": "a", "query": "q", "severity": "major", "dataset": "smoke"},
-        {"id": "b", "query": "q", "severity": "major", "dataset": "regression"},
-        {"id": "c", "query": "q", "severity": "major"},   # 默认 regression
+        {"id": "a", "query": "q", "severity": "major", "dataset": "smoke",
+         "response_contains": ["x"]},
+        {"id": "b", "query": "q", "severity": "major", "dataset": "regression",
+         "response_contains": ["x"]},
+        {"id": "c", "query": "q", "severity": "major",
+         "response_contains": ["x"]},   # 默认 regression
     ], ensure_ascii=False), encoding="utf-8")
     assert [x.case_id for x in load_evalset(p, dataset="smoke")] == ["a"]
     assert [x.case_id for x in load_evalset(p, dataset=["regression"])] == ["b", "c"]

@@ -1,34 +1,59 @@
-"""agent_eval 本地控制台后端。
+"""agent_eval 本地控制台后端（第二批 WebUI / 工程边界整改）。
 
 零依赖：只用 Python 标准库（http.server + 框架本身）。
 启动：python3 webui/server.py   →  http://127.0.0.1:8900
 
+启动日志会打印一次性会话 Token。所有 /api/* 请求（含 GET）与非 GET 请求
+都必须在请求头里带 ``X-Agent-Eval-Token: <token>``；前端首次打开页面时把
+Token 粘贴到顶部输入框（存 sessionStorage），之后 api() 自动附加。
+
+安全边界：
+- Host / Origin 白名单（只认 127.0.0.1 / localhost + 实际监听端口），
+  Content-Type: application/json 强制，请求体 ≤ 1MB，拒绝 chunked。
+- Python 适配器只能放在 webui/adapters/ 专用目录，resolve + is_relative_to
+  校验；不再按请求把任意目录 sys.path.insert。
+- 评估集 / failures_path / signoffs_path 限定在允许根目录内；HTTP 目标
+  限定 http(s) 协议 + 回环白名单（其他主机须显式配置白名单环境变量）。
+- baseline 必须是 0~1 的有限数；生产/CI（EVAL_ENV 非 local/demo）拒绝
+  force_uncalibrated / no-strict-review 类危险开关，零漏审门禁恒开启。
+- review_feedback / review_history 复用 CLI 校验与归一化逻辑，拒绝客户端
+  直接提供汇总指标；feedback 的 finding_id 必须属于本次报告。
+- 文件写入走进程内锁 + 唯一临时文件 + os.replace；快照失败记 logging
+  并在响应里标注；全链路带 request_id 与安全响应头 / CSP。
+
 API：
-    GET  /                     前端页面
-    GET  /api/meta             评估集与适配器清单（含 dataset 标签分布）
-    GET  /api/health?adapter=  检测某适配器是否在线（HTTP 型被测对象用）
-    POST /api/run              跑批：{evalset, adapter, fixed, baseline, level,
-                                dataset, env, export_failures, signoffs_path}
-                                零漏审默认开启；signoffs_path 指向控制台目录下
-                                已人工签核的审核队列 JSON（也可用环境变量
-                                AGENT_EVAL_SIGNOFFS 指定）
+    GET  /                     前端页面（注入 CSP nonce）
+    GET  /api/meta             评估集与适配器清单
+    GET  /api/health?adapter=  检测某适配器是否在线
+    GET  /api/projects         项目清单（headers 脱敏）
     GET  /api/cases?path=      读评估集全部用例（path 必须已注册）
-    POST /api/cases            新增用例：{path, case}
-    PUT  /api/cases            更新用例：{path, id, case}
+    POST /api/run              跑批
+    POST /api/cases            新增用例
+    PUT  /api/cases            更新用例
     DELETE /api/cases?path=&id= 删除用例
-    POST /api/failures/promote  失败样本回灌：{path, ids?, overwrite?}
+    POST /api/failures/promote  失败样本回灌
     POST /api/coverage         生成覆盖账本 HTML 报告
     POST /api/projects         注册自定义项目
+    DELETE /api/projects?name= 删除项目
 """
 from __future__ import annotations
 
+import copy
+import hmac
 import importlib.util
+import ipaddress
 import json
+import logging
+import math
 import os
 import re
+import secrets
 import sys
+import tempfile
+import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -38,9 +63,24 @@ AGENT_EVAL = BASE / "agent_eval"
 DEMO_DIR = AGENT_EVAL / "examples" / "demo_project"
 WEBUI_DIR = Path(__file__).resolve().parent
 PROJECTS_FILE = WEBUI_DIR / "projects.json"            # 手动添加的项目注册表
+EVALSETS_DIR = WEBUI_DIR / "evalsets"                  # 新建空评估集专用目录
+ADAPTERS_DIR = WEBUI_DIR / "adapters"                  # Python 适配器专用目录
+SNAPSHOTS_DIR = WEBUI_DIR / "snapshots"
+FAILURES_FILE = WEBUI_DIR / "failures.json"
+
+# 允许读写评估集的根目录。所有路径都先 resolve() 再 is_relative_to() 校验，
+# 符号链接 / ".." 绕过在这里统一挡掉。DEMO_DIR / examples 保留给合法本地示例。
+EVALSET_ROOTS = tuple(p.resolve() for p in (
+    WEBUI_DIR, DEMO_DIR, AGENT_EVAL / "examples",
+))
 
 sys.path.insert(0, str(AGENT_EVAL))
 sys.path.insert(1, str(DEMO_DIR))
+# 只允许把「固定专用目录」一次性加入 sys.path，供专用目录里的适配器互相 import；
+# 严禁按请求把任意目录 insert 进来（见 build_custom_adapter）。
+_ADAPTER_DIR_STR = str(ADAPTERS_DIR.resolve())
+if _ADAPTER_DIR_STR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR_STR)
 
 from evalset import load_evalset, dataset_counts      # noqa: E402
 from harness import (BatchRunner, gate_decision, write_snapshots,   # noqa: E402
@@ -50,6 +90,55 @@ from harness import (BatchRunner, gate_decision, write_snapshots,   # noqa: E402
 from judge import load_judge_from_env                # noqa: E402
 from report import build_ledger, render_coverage_html  # noqa: E402
 from review import (build_review_queue, load_signoffs, review_stats)  # noqa: E402
+from convergence import (finding_fingerprint, summarize_review_history,  # noqa: E402
+                         ReviewPolicy)
+from reviewer_metrics import validate_feedback      # noqa: E402
+
+
+# ---------- 日志 / 会话 Token / 安全常量 ----------
+
+log = logging.getLogger("agent_eval.webui")
+
+# 启动时生成的一次性随机 Token；AGENT_EVAL_WEBUI_TOKEN 可显式指定（便于自动化）。
+_STARTUP_TOKEN = secrets.token_urlsafe(24)
+TOKEN_HEADER = "X-Agent-Eval-Token"
+MAX_BODY_BYTES = 1024 * 1024          # 1MB
+LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+SAFE_ENVS = {"", "local", "demo"}     # EVAL_ENV 不在此集合即视为 CI / 生产
+DANGEROUS_SWITCHES = ("force_uncalibrated", "no_strict_review", "no_strict")
+SUMMARY_METRIC_KEYS = {"total_cycles", "final_action", "cycles", "policy",
+                       "new_findings", "repeated_findings", "reviewer_metrics",
+                       "precision", "false_negative_rate", "duplicate_reports"}
+_SENSITIVE_KEY_PARTS = ("token", "key", "secret", "password", "auth", "credential")
+_FILE_LOCK = threading.RLock()        # 进程内锁：保护所有落盘 + harness 固定 tmp
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+}
+
+
+def current_token() -> str:
+    return os.environ.get("AGENT_EVAL_WEBUI_TOKEN") or _STARTUP_TOKEN
+
+
+def dangerous_switches_allowed() -> bool:
+    """服务端策略：EVAL_ENV 非 local/demo（CI/生产）时危险开关一律拒绝。"""
+    return (os.environ.get("EVAL_ENV") or "").strip().lower() in SAFE_ENVS
+
+
+def _ensure_dir(d: Path) -> None:
+    # 本机定制版 Python 的 os.mkdir 在目录已存在时也可能抛 FileExistsError，
+    # exist_ok=True 兜不住，必须先判断再建。
+    if not d.is_dir():
+        try:
+            d.mkdir(parents=True)
+        except FileExistsError:
+            pass
 
 
 def _load_module(name: str, path: Path):
@@ -69,11 +158,8 @@ import agent as demo_agent  # noqa: E402  (来自 DEMO_DIR)
 class DemoScopedAdapter(AgentAdapter):
     """demo 专用：缺陷开关与副作用日志随 context 注入，不动模块全局。
 
-    为什么不改全局（BUGS[k] = ... / NOTIFY_LOG.clear()）：server 是
-    ThreadingHTTPServer，并发 /api/run（红绿两种模式）或 /api/health
-    探活与正在跑的批次会互相踩踏全局开关——典型竞态。
-    每次调用注入独立 bugs / notify_log 后，并发跑批互不可见。
-    多轮用例（turns）共享同一份 notify_log（基类 run_turns 透传 context）。
+    ThreadingHTTPServer 下并发 /api/run（红绿两种模式）或 /api/health
+    探活与正在跑的批次互不干扰；多轮用例共享同一份 notify_log。
     """
 
     def __init__(self, fixed: bool) -> None:
@@ -87,6 +173,7 @@ class DemoScopedAdapter(AgentAdapter):
 
     def health(self) -> bool:
         return True      # 进程内离线 mock，探活恒绿
+
 
 # ---------- 注册表 ----------
 
@@ -105,8 +192,6 @@ ADAPTERS = {
 
 def build_adapter(kind: str, fixed: bool):
     if kind == "demo":
-        # 缺陷开关按请求注入 context（见 DemoScopedAdapter），不再改全局——
-        # ThreadingHTTPServer 下并发跑批/探活互不干扰
         return DemoScopedAdapter(fixed=fixed)
     if kind.startswith("c:"):
         name = kind[2:]
@@ -117,7 +202,65 @@ def build_adapter(kind: str, fixed: bool):
     raise ValueError(f"未知适配器: {kind}")
 
 
-# ---------- 手动添加的自定义项目（projects.json，热加载，改完即生效） ----------
+# ---------- 路径 / 目标白名单 ----------
+
+def _resolve_within(raw, roots, *, must_exist: bool = False,
+                    suffix: str | None = None, label: str = "路径") -> Path:
+    """resolve() 后必须落在 roots 之一内；防 '..' / 符号链接 / 绝对路径越界。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label}不能为空")
+    try:
+        p = Path(raw).resolve()
+    except (OSError, RuntimeError) as e:
+        raise ValueError(f"{label}无法解析: {e}") from e
+    if not any(p.is_relative_to(r) for r in roots):
+        raise ValueError(f"{label}不在允许目录内（仅允许: "
+                         f"{', '.join(str(r) for r in roots)}）")
+    if suffix and p.suffix != suffix:
+        raise ValueError(f"{label}必须是 {suffix} 文件: {p.name}")
+    if must_exist and not p.is_file():
+        raise ValueError(f"{label}文件不存在: {p}")
+    return p
+
+
+def validate_http_target(url: str) -> str:
+    """HTTP 目标白名单：只认 http/https + 回环主机（其余须显式白名单）。
+
+    默认拒绝公网、私网非回环、链路本地 / 云元数据地址（169.254.169.254）、
+    保留地址与 userinfo，避免 SSRF。合法本地示例 http://127.0.0.1:9000 可用；
+    确需访问其他主机时由运维显式设置 AGENT_EVAL_HTTP_HOST_ALLOWLIST。
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("HTTP 目标 URL 不能为空")
+    u = url.strip()
+    p = urlparse(u)
+    if p.scheme not in ("http", "https"):
+        raise ValueError("HTTP 目标只允许 http / https 协议")
+    if p.username or p.password:
+        raise ValueError("HTTP 目标不允许在 URL 里携带用户名/密码")
+    host = (p.hostname or "").lower().strip("[]")
+    if not host:
+        raise ValueError("HTTP 目标缺少主机名")
+    allowed = set(LOCAL_HOSTNAMES)
+    for item in (os.environ.get("AGENT_EVAL_HTTP_HOST_ALLOWLIST") or "").split(","):
+        item = item.strip().lower().strip("[]")
+        if item:
+            allowed.add(item)
+    if host not in allowed:
+        raise ValueError(f"HTTP 目标主机未在白名单内: {host}（仅允许回环地址；"
+                         "其他主机需显式配置 AGENT_EVAL_HTTP_HOST_ALLOWLIST）")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None                       # 域名（localhost 或显式白名单主机名）
+    if ip is not None:
+        if not ip.is_loopback or ip.is_link_local or ip.is_multicast \
+                or ip.is_reserved or ip.is_unspecified:
+            raise ValueError(f"HTTP 目标 IP 不允许: {host}（禁止私网/链路本地/元数据地址）")
+    return u
+
+
+# ---------- 手动添加的自定义项目（projects.json，热加载） ----------
 
 def get_path(obj, path: str):
     """点路径取值：a.b.c；列表索引用 a.0.b。"""
@@ -141,12 +284,62 @@ def load_projects() -> list[dict]:
         return []
 
 
+def redact_projects(items: list[dict]) -> list[dict]:
+    """GET /api/projects 返回前脱敏：headers 值一律不打回前端，URL 去 query。"""
+    out = []
+    for p in items or []:
+        if not isinstance(p, dict):
+            continue
+        q = copy.deepcopy(p)
+        http = q.get("http")
+        if isinstance(http, dict):
+            hdrs = http.get("headers")
+            if isinstance(hdrs, dict):
+                http["headers"] = {str(k): "***" for k in hdrs}
+                http["headers_redacted"] = True
+            tpl = http.get("body_template")
+            if isinstance(tpl, dict):
+                # 请求体模板里也可能夹带 api_key / password 之类字段。
+                http["body_template"] = {
+                    str(k): ("***" if any(p in str(k).lower()
+                                          for p in _SENSITIVE_KEY_PARTS) else v)
+                    for k, v in tpl.items()
+                }
+            for key in ("url", "health_url"):
+                v = http.get(key)
+                if isinstance(v, str) and v:
+                    try:
+                        http[key] = urlparse(v)._replace(query="", fragment="").geturl()
+                    except ValueError:
+                        http[key] = "***"
+        out.append(q)
+    return out
+
+
+def _atomic_write_json(path: Path, data) -> None:
+    """进程内锁 + 唯一临时文件 + os.replace：修掉固定 .json.tmp 并发竞态。"""
+    path = Path(path)
+    with _FILE_LOCK:
+        _ensure_dir(path.parent)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                        dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+
 def save_projects(items: list[dict]) -> None:
-    PROJECTS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2),
-                             encoding="utf-8")
+    _atomic_write_json(PROJECTS_FILE, items)
 
 
-# ---------- 评估集用例 CRUD（增删改查，直接写回 JSON 文件） ----------
+# ---------- 评估集用例 CRUD ----------
 
 def registered_evalsets() -> dict[str, str]:
     """所有可操作的评估集：内置 + 自定义项目注册的。path -> label。"""
@@ -159,11 +352,24 @@ def registered_evalsets() -> dict[str, str]:
 
 
 def resolve_evalset_path(path_str: str) -> Path:
-    """只允许读写控制台里注册过的评估集——防止任意文件读写。"""
-    reg = registered_evalsets()
-    if path_str not in reg:
+    """只允许读写控制台里注册过的评估集，且必须落在允许根目录内。"""
+    try:
+        candidate = Path(path_str).resolve()
+    except (OSError, RuntimeError) as e:
+        raise ValueError(f"评估集路径无法解析: {e}") from e
+    registered = False
+    for raw in registered_evalsets():
+        try:
+            if Path(raw).resolve() == candidate:
+                registered = True
+                break
+        except (OSError, RuntimeError):
+            continue
+    if not registered:
         raise ValueError("评估集路径未注册，拒绝读写（只能改下拉里已注册的评估集）")
-    return Path(path_str)
+    if not any(candidate.is_relative_to(r) for r in EVALSET_ROOTS):
+        raise ValueError("评估集路径不在允许目录内，拒绝读写")
+    return candidate
 
 
 def _read_cases(path: Path) -> list:
@@ -196,7 +402,6 @@ def _validate_case(case: dict, others: list[dict],
         case["response_contains"] = [s.strip() for s in v.split(",") if s.strip()]
     v = case.get("judge_criteria")
     if isinstance(v, str):
-        # 前端每行一条；API 直接调用也允许传字符串
         case["judge_criteria"] = [s.strip() for s in v.splitlines() if s.strip()]
     elif isinstance(v, list):
         case["judge_criteria"] = [str(x).strip() for x in v if str(x).strip()]
@@ -220,7 +425,6 @@ def _validate_case(case: dict, others: list[dict],
         case["route"] = str(case["route"]).strip()
     if not str(case.get("owner") or "").strip():
         case.pop("owner", None)
-    # 多轮 turns：空数组直接删掉；非空则必须是对象数组且每轮有非空 query
     tv = case.get("turns")
     if isinstance(tv, list) and not tv:
         case.pop("turns", None)
@@ -234,49 +438,55 @@ def _validate_case(case: dict, others: list[dict],
 
 
 def save_evalset_cases(path: Path, cases: list[dict]) -> None:
-    """写回前先整集校验（必填/重复 id）——半成品评估集不许进门禁。
-
-    空数组仅允许出现在新评估集的起步阶段（文件此前为空/不存在）；
-    一旦有用例，就不允许删到空。
-    """
+    """写回前先整集校验；落盘走唯一临时文件 + os.replace（无 .json.tmp 竞态）。"""
+    path = Path(path)
     if not cases and path.exists() and _read_cases(path):
         raise ValueError("评估集至少要保留 1 条用例（删除后不能为空）")
-    tmp = path.with_suffix(".json.tmp")
-    try:
-        tmp.write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _check(tmp: Path) -> None:
         if cases:
             load_evalset(str(tmp))      # 整集校验不过就别落盘，也别留半成品
-        tmp.replace(path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()                # 校验失败时清掉临时文件，不留垃圾
+
+    with _FILE_LOCK:
+        _ensure_dir(path.parent)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                        dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cases, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            _check(tmp)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
 
 
 class GenericHttpAdapter(AgentAdapter):
     """通用 HTTP 适配器：配置驱动的响应映射，接任何 REST 形态的 Agent 服务。
 
-    配置（projects.json 里项目的 http 字段）：
-        url            必填，聊天接口
-        method         POST（默认）
-        headers        额外请求头（鉴权等）
-        body_template  请求体模板，{query}/{session} 占位符会被替换
-        context_field  可选；把用例的 context_overrides 整体放进这个字段
-        health_url     可选；GET 探活地址
-        timeout        秒，默认 620
-        response_mapping:
-            final_output  点路径，或点路径数组（依次取第一个非空，做兜底）
-            tool_calls    点路径，数组元素为 {name, args} 或字符串
-            versions      {版本键: 点路径}
+    配置（projects.json 里项目的 http 字段）：url / method / headers /
+    body_template / context_field / health_url / timeout / response_mapping。
+    url 与 health_url 在构造时即过 validate_http_target 白名单。
     """
 
     def __init__(self, cfg: dict) -> None:
-        self.url = cfg["url"]
+        self.url = validate_http_target(cfg.get("url") or "")
         self.method = str(cfg.get("method") or "POST").upper()
-        self.headers = dict(cfg.get("headers") or {})
+        hdrs = cfg.get("headers") or {}
+        if not isinstance(hdrs, dict):
+            raise ValueError("http.headers 应为 JSON 对象")
+        self.headers = dict(hdrs)
         self.headers.setdefault("Content-Type", "application/json")
-        self.body_template = dict(cfg.get("body_template") or {"query": "{query}"})
+        body_tpl = cfg.get("body_template") or {"query": "{query}"}
+        if not isinstance(body_tpl, dict):
+            raise ValueError("http.body_template 应为 JSON 对象")
+        self.body_template = dict(body_tpl)
         self.context_field = cfg.get("context_field")
-        self.health_url = cfg.get("health_url") or ""
+        self.health_url = (validate_http_target(cfg["health_url"])
+                           if cfg.get("health_url") else "")
         self.timeout = int(cfg.get("timeout", 620))
         m = cfg.get("response_mapping") or {}
         self.m_final = m.get("final_output") or []
@@ -332,7 +542,7 @@ class GenericHttpAdapter(AgentAdapter):
             query=query,
             final_output=str(final if final is not None else ""),
             tool_calls=tools,
-            state={"response": out},                      # 全量响应入 state，点路径断言
+            state={"response": out},
             versions=versions,
         )
 
@@ -341,6 +551,8 @@ def build_custom_adapter(cfg: dict):
     t = cfg.get("adapter_type")
     if t == "http":
         http_cfg = cfg.get("http") or {}
+        if not isinstance(http_cfg, dict):
+            raise ValueError("http 配置应为 JSON 对象")
         if not http_cfg.get("url"):
             raise ValueError("http 类型缺少 url")
         return GenericHttpAdapter(http_cfg)
@@ -349,14 +561,12 @@ def build_custom_adapter(cfg: dict):
         f = str(pc.get("file") or "").strip()
         if not f:
             raise ValueError("Python 适配器必须填 .py 文件路径；如果被测对象是 HTTP 服务，请把接入类型改回 HTTP")
-        path = Path(f)
-        if not path.is_file():
-            raise ValueError(f"适配器文件不存在: {f}（注意填文件路径，不是目录）")
-        if path.suffix != ".py":
+        if Path(f).suffix != ".py":
             raise ValueError(f"适配器文件必须是 .py 后缀: {f}")
-        mod_dir = str(path.resolve().parent)
-        if mod_dir not in sys.path:
-            sys.path.insert(0, mod_dir)
+        # 专用目录 + resolve + is_relative_to：任意目录的 .py 一律拒绝，
+        # 也绝不按请求把该目录 sys.path.insert（专用目录已在模块加载时固定加入）。
+        path = _resolve_within(f, (ADAPTERS_DIR.resolve(),), must_exist=True,
+                               suffix=".py", label="Python 适配器")
         mod = _load_module("ui_proj_" + re.sub(r"\W", "_", cfg.get("name", "proj")), path)
         cls = getattr(mod, pc.get("class_name") or "", None)
         if cls is None:
@@ -372,8 +582,8 @@ def build_custom_adapter(cfg: dict):
 def validate_project(p: dict) -> tuple[int, str]:
     """添加前校验。返回 (用例数, 适配器摘要)；失败抛 ValueError。
 
-    评估集路径可留空：自动在 webui/evalsets/<项目名>.json 建空集，
-    之后在「用例维护」里逐步添加用例。
+    评估集路径可留空：自动在 webui/evalsets/<项目名>.json 建空集。
+    显式路径必须落在允许根目录内（resolve + is_relative_to）。
     """
     name = (p.get("name") or "").strip()
     if not name or not re.match(r"[\w\u4e00-\u9fff-]{1,40}$", name):
@@ -382,26 +592,120 @@ def validate_project(p: dict) -> tuple[int, str]:
         raise ValueError(f"项目名已存在: {name}")
     eset = (p.get("evalset") or "").strip()
     if not eset:
-        evalsets_dir = WEBUI_DIR / "evalsets"
-        # 注意：本机定制版 Python 的 os.mkdir 在目录已存在时也会抛 FileExistsError，
-        # exist_ok=True 兜不住，必须先判断再建
-        if not evalsets_dir.is_dir():
-            try:
-                evalsets_dir.mkdir(parents=True)
-            except FileExistsError:
-                pass
-        eset = str(evalsets_dir / f"{name}.json")
+        _ensure_dir(EVALSETS_DIR)
+        eset = str(EVALSETS_DIR / f"{name}.json")
         if not Path(eset).exists():
-            Path(eset).write_text("[]", encoding="utf-8")   # 空集起步
-        p["evalset"] = eset
+            _atomic_write_json(Path(eset), [])          # 空集起步
     else:
-        if not Path(eset).exists():
-            raise ValueError(f"评估集文件不存在: {eset}")
+        eset = str(_resolve_within(eset, EVALSET_ROOTS, must_exist=True,
+                                   suffix=".json", label="评估集路径"))
+    p["evalset"] = eset                                 # 保存规范化后的绝对路径
     raw = _read_cases(Path(eset))
-    n = len(load_evalset(eset)) if raw else 0    # 有用例才做整集校验
+    n = len(load_evalset(eset)) if raw else 0           # 有用例才做整集校验
     adapter = build_custom_adapter(p)
     desc = f"{type(adapter).__name__}"
     return n, desc
+
+
+# ---------- 跑批请求参数校验 / 归一化（复用 CLI 口径） ----------
+
+def parse_baseline(value) -> float:
+    """baseline 必须是有限数且 0 <= x <= 1；NaN/Inf/越界/布尔一律拒绝。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("baseline 必须是 0~1 的有限数")
+    try:
+        b = float(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError("baseline 必须是 0~1 的有限数") from e
+    if not math.isfinite(b) or not (0.0 <= b <= 1.0):
+        raise ValueError("baseline 必须是 0~1 的有限数")
+    return b
+
+
+def normalize_review_history(raw) -> dict:
+    """复用 CLI 的 summarize_review_history；拒绝客户端直接给汇总指标。"""
+    if isinstance(raw, dict):
+        raise ValueError("review_history 不接受客户端直接提供的汇总指标；"
+                         "请传多轮原始历史数组，由服务端按 CLI 逻辑归一化")
+    if not isinstance(raw, list):
+        raise ValueError("review_history 应为多轮原始历史数组（CLI 口径）")
+    if len(raw) > 20:
+        raise ValueError("review_history 轮次过多（上限 20）")
+    for item in raw:
+        if isinstance(item, dict) and (SUMMARY_METRIC_KEYS & set(item)):
+            raise ValueError("review_history 每轮只能给原始 cases / outcomes，"
+                             "禁止夹带汇总指标")
+    return summarize_review_history(raw, ReviewPolicy(3))
+
+
+def validate_feedback_against_report(feedback: list[dict], report) -> list[dict]:
+    """finding_id 必须属于本次报告，按 convergence.finding_fingerprint 口径。"""
+    allowed = set()
+    for o in report.outcomes:
+        for a in o.assertions:
+            allowed.add(finding_fingerprint(o.case.case_id, a))
+    for e in feedback:
+        if e["finding_id"] not in allowed:
+            raise ValueError("review_feedback 的 finding_id 不属于本次报告: "
+                             f"{e['finding_id']}（须用报告里的 finding 指纹）")
+    return feedback
+
+
+def parse_run_body(body: dict) -> dict:
+    """把 /api/run 请求体校验 / 归一化成内部参数；非法一律 ValueError。"""
+    if not isinstance(body, dict):
+        raise ValueError("请求体必须是 JSON 对象")
+    evalset_id = body.get("evalset")
+    adapter_kind = body.get("adapter")
+    if not isinstance(evalset_id, str) or not isinstance(adapter_kind, str) \
+            or not evalset_id or not adapter_kind:
+        raise ValueError("evalset / adapter 必填且为字符串")
+    baseline = parse_baseline(body.get("baseline", 1.0))
+    level = str(body.get("level") or "L0").upper()
+    if level not in ("L0", "L1", "L2"):
+        raise ValueError("level 只能是 L0 / L1 / L2")
+
+    force_uncalibrated = bool(body.get("force_uncalibrated", False))
+    no_strict_review = bool(body.get("no_strict_review", False)
+                            or body.get("no_strict", False))
+    if (force_uncalibrated or no_strict_review) and not dangerous_switches_allowed():
+        raise ValueError("生产/CI 环境（EVAL_ENV 非 local/demo）禁止 "
+                         f"{'/'.join(DANGEROUS_SWITCHES)} 类危险开关")
+
+    dataset = body.get("dataset") or None
+    if dataset is not None and not isinstance(dataset, (str, list)):
+        raise ValueError("dataset 应为字符串或字符串数组")
+    env = body.get("env") or None
+    if env is not None and (not isinstance(env, str)
+                            or not re.match(r"^[\w.-]{1,32}$", env)):
+        raise ValueError("env 只能是 1~32 位字母/数字/下划线/连字符/点")
+    export_failures_flag = bool(body.get("export_failures", False))
+
+    # 复用 CLI 的 validate_feedback / summarize_review_history
+    review_feedback = validate_feedback(body.get("review_feedback") or [])
+    review_history = normalize_review_history(body.get("review_history") or [])
+
+    # 零漏审签核：只允许控制台目录下的文件名，避免任意路径读取。
+    signoffs_name = (body.get("signoffs_path")
+                     or os.environ.get("AGENT_EVAL_SIGNOFFS"))
+    signoffs = None
+    if signoffs_name:
+        sp = Path(str(signoffs_name))
+        if sp.is_absolute() or ".." in sp.parts:
+            raise ValueError("signoffs_path 只能是控制台目录下的文件名")
+        sp = _resolve_within(str(WEBUI_DIR / sp), (WEBUI_DIR.resolve(),),
+                             suffix=".json", label="signoffs_path")
+        signoffs = load_signoffs(sp) if sp.is_file() else None
+
+    return {
+        "evalset_id": evalset_id, "adapter_kind": adapter_kind,
+        "fixed": bool(body.get("fixed", False)), "baseline": baseline,
+        "level": level, "force_uncalibrated": force_uncalibrated,
+        "dataset": dataset, "env": env,
+        "export_failures": export_failures_flag,
+        "review_feedback": review_feedback, "review_history": review_history,
+        "signoffs": signoffs,
+    }
 
 
 def serialize_report(report, gate_ok, gate_reasons, baseline) -> dict:
@@ -410,46 +714,215 @@ def serialize_report(report, gate_ok, gate_reasons, baseline) -> dict:
                           gate_reasons=gate_reasons, baseline=baseline)
 
 
-class Handler(BaseHTTPRequestHandler):
+# ---------- HTTP Handler ----------
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AgentEvalConsole/1.0"
+    sys_version = ""                  # 不暴露 Python 版本
+
+    def log_message(self, fmt: str, *args) -> None:
+        try:
+            msg = fmt % args
+        except Exception:                                 # noqa: BLE001
+            msg = str(fmt)
+        log.info("[req=%s] %s %s", getattr(self, "request_id", "-"),
+                 self.address_string(), msg)
+
+    def _send(self, code: int, body: bytes, ctype: str,
+              extra: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for k, v in _SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        self.send_header("X-Request-Id", getattr(self, "request_id", "-"))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
 
-    def _json(self, obj: dict, code: int = 200) -> None:
+    def _json(self, obj: dict, code: int = 200, extra: dict | None = None) -> None:
+        hdrs = {"Content-Security-Policy":
+                "default-src 'none'; frame-ancestors 'none'"}
+        if extra:
+            hdrs.update(extra)
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
-                   "application/json; charset=utf-8")
+                   "application/json; charset=utf-8", hdrs)
+
+    def _html(self, code: int, body: bytes, *, nonce: str | None = None) -> None:
+        if nonce:
+            csp = ("default-src 'self'; "
+                   f"script-src 'nonce-{nonce}'; "
+                   "style-src 'self' 'unsafe-inline'; "
+                   "img-src 'self' data:; connect-src 'self'; "
+                   "object-src 'none'; base-uri 'self'; form-action 'self'; "
+                   "frame-ancestors 'none'")
+        else:
+            # coverage.html 由框架渲染，含内联脚本；用宽松策略但保留其余限制。
+            csp = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                   "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                   "connect-src 'self'; object-src 'none'; base-uri 'self'; "
+                   "form-action 'self'; frame-ancestors 'none'")
+        self._send(code, body, "text/html; charset=utf-8",
+                   {"Content-Security-Policy": csp})
+
+    def _reject(self, code: int, msg: str) -> bool:
+        self._json({"error": msg,
+                    "request_id": getattr(self, "request_id", "-")}, code)
+        return False
+
+    def _check_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip()
+        if not host or "@" in host:
+            return self._reject(400, "非法 Host 头")
+        parsed = urlparse("http://" + host)
+        hostname = (parsed.hostname or "").lower().strip("[]")
+        try:
+            port = parsed.port
+        except ValueError:
+            return self._reject(400, "非法 Host 端口")
+        actual_port = self.server.server_address[1]
+        if hostname not in LOCAL_HOSTNAMES:
+            return self._reject(403, f"Host 不在白名单内: {hostname}")
+        if port != actual_port:
+            return self._reject(403, "Host 端口与实际监听端口不一致")
+        return True
+
+    def _check_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True                  # 同源导航/非浏览器请求
+        port = self.server.server_address[1]
+        allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}",
+                   f"http://[::1]:{port}"}
+        if origin not in allowed:
+            return self._reject(403, "跨源请求被拒绝（Origin 不在本地白名单内）")
+        return True
+
+    def _check_body_meta(self) -> bool:
+        if self.headers.get("Transfer-Encoding"):
+            return self._reject(400, "不支持 chunked 请求体")
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            n = 0
+        else:
+            try:
+                n = int(raw_len)
+            except ValueError:
+                return self._reject(400, "非法 Content-Length")
+        if n < 0 or n > MAX_BODY_BYTES:
+            return self._reject(413, f"请求体超过 {MAX_BODY_BYTES} 字节上限")
+        if n or self.command in ("POST", "PUT", "PATCH"):
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._reject(415, "请求必须使用 Content-Type: application/json")
+        self._body_len = n
+        return True
+
+    def _check_token(self) -> bool:
+        needs_token = (urlparse(self.path).path.startswith("/api/")
+                       or self.command != "GET")
+        if not needs_token:
+            return True                # 静态页面本身不含 Token / 密钥
+        supplied = self.headers.get(TOKEN_HEADER, "")
+        if not supplied or not hmac.compare_digest(str(supplied), current_token()):
+            return self._reject(401, "缺少或无效的会话 Token（见启动日志，请求头 "
+                                    f"{TOKEN_HEADER}）")
+        return True
+
+    def _drain_body(self, n: int) -> None:
+        """拒绝请求时丢弃已发送的 body，避免带未读数据的连接被 RST。
+
+        只丢有界数据（≤1MB+1）且设短超时，声明超大但实际不发数据的连接
+        不会把线程挂死。
+        """
+        remaining = min(n, MAX_BODY_BYTES + 1)
+        self.connection.settimeout(0.5)
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, TimeoutError, ValueError):
+            pass
+        finally:
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
+
+    def _drain_declared_body(self) -> None:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n > 0:
+            self._drain_body(n)
+
+    def _guard(self) -> bool:
+        """所有请求统一前置：Host / Origin / body / Token。"""
+        self.request_id = uuid.uuid4().hex[:12]
+        self._body_len = None
+        for check in (self._check_host, self._check_origin,
+                      self._check_body_meta, self._check_token):
+            if not check():
+                self._drain_declared_body()
+                return False
+        return True
+
+    def _read_json(self) -> dict | None:
+        """按已校验的长度读一次 body；失败时已发错误响应，返回 None。"""
+        if self._body_len is None:
+            return {}
+        raw = self.rfile.read(self._body_len)
+        if len(raw) != self._body_len:
+            self._reject(400, "请求体读取不完整")
+            return None
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            self._reject(400, f"请求体非法 JSON: {e}")
+            return None
+        if not isinstance(obj, dict):
+            self._reject(400, "请求体必须是 JSON 对象")
+            return None
+        return obj
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path in ("/", "/index.html"):
-            html = (WEBUI_DIR / "index.html").read_bytes()
-            self._send(200, html, "text/html; charset=utf-8")
+        if not self._guard():
             return
-        if parsed.path == "/coverage.html":
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path in ("/", "/index.html"):
+            # 每次响应生成独立 nonce，替换页面里的占位符；script 标签与
+            # meta CSP / 响应头 CSP 用同一个 nonce，内联脚本才可安全执行。
+            nonce = secrets.token_hex(16)
+            html = (WEBUI_DIR / "index.html").read_bytes().replace(
+                b"__CSP_NONCE__", nonce.encode("ascii"))
+            self._html(200, html, nonce=nonce)
+            return
+        if path == "/coverage.html":
             f = WEBUI_DIR / "coverage.html"
             if not f.is_file():
                 self._json({"error": "还没有生成覆盖报告，先点「生成覆盖审计报告」"}, 404)
                 return
-            self._send(200, f.read_bytes(), "text/html; charset=utf-8")
+            self._html(200, f.read_bytes())
             return
-        if parsed.path == "/api/meta":
+        if path == "/api/meta":
             evalsets = {k: {**v, "cases": _safe_count(v["path"]),
                             "datasets": _safe_datasets(v["path"])}
                         for k, v in EVALSETS.items()}
             adapters = dict(ADAPTERS)
             for p in load_projects():
                 eid = f"c:{p['name']}"
-                n = _safe_count(p.get("evalset") or "")
                 evalsets[eid] = {
                     "label": f"[自定义] {p['name']}",
                     "path": p.get("evalset") or "",
                     "adapters": [eid],
                     "adapter_type": p.get("adapter_type"),
-                    "cases": n,
+                    "cases": _safe_count(p.get("evalset") or ""),
                     "datasets": _safe_datasets(p.get("evalset") or ""),
                 }
                 adapters[eid] = {"label": f"{p['name']}（{p.get('adapter_type')}）"}
@@ -463,22 +936,23 @@ class Handler(BaseHTTPRequestHandler):
                 },
             })
             return
-        if parsed.path == "/api/projects":
-            self._json({"projects": load_projects()})
+        if path == "/api/projects":
+            # 认证 + headers 脱敏双保险，绝不把鉴权头/密钥打回浏览器。
+            self._json({"projects": redact_projects(load_projects())})
             return
-        if parsed.path == "/api/cases":
+        if path == "/api/cases":
             try:
-                path = resolve_evalset_path(parse_qs(parsed.query).get("path", [""])[0])
-                cases = _read_cases(path)
+                path_obj = resolve_evalset_path(parse_qs(parsed.query).get("path", [""])[0])
+                cases = _read_cases(path_obj)
             except ValueError as e:                   # noqa: BLE001
                 self._json({"error": str(e)}, 400)
                 return
             except Exception as e:                    # noqa: BLE001
                 self._json({"error": f"读取失败: {e}"}, 400)
                 return
-            self._json({"path": str(path), "cases": cases})
+            self._json({"path": str(path_obj), "cases": cases})
             return
-        if parsed.path == "/api/health":
+        if path == "/api/health":
             adapter = parse_qs(parsed.query).get("adapter", [""])[0]
             try:
                 ok = build_adapter(adapter, fixed=True).health()
@@ -491,19 +965,20 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not self._guard():
+            return
         path = urlparse(self.path).path
         if path == "/api/failures/promote":
-            try:
-                body = json.loads(self.rfile.read(
-                    int(self.headers.get("Content-Length", 0))))
-            except Exception as e:                        # noqa: BLE001
-                self._json({"error": f"请求体非法: {e}"}, 400)
+            body = self._read_json()
+            if body is None:
                 return
             self._handle_promote(body)
             return
         if path == "/api/cases":
+            body = self._read_json()
+            if body is None:
+                return
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 p = resolve_evalset_path(body.get("path", ""))
                 cases = _read_cases(p)
                 new_case = _validate_case(body.get("case") or {}, cases)
@@ -518,12 +993,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "id": new_case["id"], "total": len(cases)})
             return
         if path == "/api/coverage":
-            # 生成覆盖账本 HTML 审计报告。规格默认 webui/coverage_spec.json，
-            # 也可在请求体里传 {"spec": [...]} 直接给规格数组（无需落盘）。
+            body = self._read_json()
+            if body is None:
+                return
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 if isinstance(body.get("spec"), list):
-                    import tempfile
                     fd, tmp = tempfile.mkstemp(suffix=".json", text=True)
                     with os.fdopen(fd, "w", encoding="utf-8") as f:
                         json.dump(body["spec"], f, ensure_ascii=False)
@@ -548,14 +1022,16 @@ class Handler(BaseHTTPRequestHandler):
                             "audit_pass": ledger.audit_pass()})
             except ValueError as e:
                 self._json({"error": str(e)}, 400)
-                return
             except Exception as e:                        # noqa: BLE001
+                log.exception("[req=%s] 覆盖报告生成失败", self.request_id)
                 self._json({"error": f"生成失败: {e}"}, 500)
-                return
+            return
         if path == "/api/projects":
+            body = self._read_json()
+            if body is None:
+                return
             try:
-                p = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                n, desc = validate_project(p)
+                n, desc = validate_project(body)
             except ValueError as e:
                 self._json({"error": str(e)}, 400)
                 return
@@ -563,54 +1039,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": f"请求体非法: {e}"}, 400)
                 return
             items = load_projects()
-            p["cases"] = n
-            p["adapter_desc"] = desc
-            p["added_at"] = time.strftime("%Y-%m-%d %H:%M")
-            items.append(p)
+            body["cases"] = n
+            body["adapter_desc"] = desc
+            body["added_at"] = time.strftime("%Y-%m-%d %H:%M")
+            items.append(body)
             save_projects(items)
-            self._json({"ok": True, "name": p["name"], "cases": n, "desc": desc})
+            self._json({"ok": True, "name": body["name"], "cases": n, "desc": desc})
             return
-        if path != "/api/run":
-            self._json({"error": "not found"}, 404)
+        if path == "/api/run":
+            self._handle_run()
+            return
+        self._json({"error": "not found"}, 404)
+
+    def _handle_run(self) -> None:
+        body = self._read_json()
+        if body is None:
             return
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            evalset_id = body["evalset"]
-            adapter_kind = body["adapter"]
-            fixed = bool(body.get("fixed", False))
-            baseline = float(body.get("baseline", 1.0))
-            level = str(body.get("level") or "L0").upper()
-            force_uncalibrated = bool(body.get("force_uncalibrated", False))
-            dataset = body.get("dataset") or None
-            if dataset is not None and not isinstance(dataset, (str, list)):
-                raise ValueError("dataset 应为字符串或字符串数组")
-            env = body.get("env") or None
-            if env is not None and (not isinstance(env, str)
-                                    or not re.match(r"^[\w.-]{1,32}$", env)):
-                raise ValueError("env 只能是 1~32 位字母/数字/下划线/连字符/点")
-            export_failures_flag = bool(body.get("export_failures", False))
-            review_feedback = body.get("review_feedback") or []
-            if not isinstance(review_feedback, list):
-                raise ValueError("review_feedback 应为数组")
-            review_history = body.get("review_history") or {}
-            if not isinstance(review_history, dict):
-                raise ValueError("review_history 应为对象")
-            # 零漏审签核：只允许控制台目录下的文件名，避免任意路径读取。
-            signoffs_name = (body.get("signoffs_path")
-                             or os.environ.get("AGENT_EVAL_SIGNOFFS"))
-            signoffs = None
-            if signoffs_name:
-                sp = Path(signoffs_name)
-                if sp.is_absolute() or ".." in sp.parts:
-                    raise ValueError("signoffs_path 只能是控制台目录下的文件名")
-                sp = WEBUI_DIR / sp
-                signoffs = load_signoffs(sp) if sp.is_file() else None
-            if level not in ("L0", "L1", "L2"):
-                raise ValueError("level 只能是 L0 / L1 / L2")
+            params = parse_run_body(body)
+        except ValueError as e:                           # noqa: BLE001
+            self._json({"error": str(e)}, 400)
+            return
         except Exception as e:                            # noqa: BLE001
+            log.exception("[req=%s] 跑批参数解析失败", self.request_id)
             self._json({"error": f"请求体非法: {e}"}, 400)
             return
 
+        evalset_id = params["evalset_id"]
+        adapter_kind = params["adapter_kind"]
         if evalset_id.startswith("c:"):
             name = evalset_id[2:]
             proj = next((p for p in load_projects() if p["name"] == name), None)
@@ -623,97 +1079,127 @@ class Handler(BaseHTTPRequestHandler):
         if not meta or adapter_kind not in meta["adapters"]:
             self._json({"error": "评估集与适配器不匹配"}, 400)
             return
+        try:
+            eval_path = resolve_evalset_path(meta["path"])
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
 
-        adapter = build_adapter(adapter_kind, fixed)
+        try:
+            adapter = build_adapter(adapter_kind, params["fixed"])
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
         if adapter_kind.startswith("c:"):
-            hf = getattr(adapter, "health", None)      # python 型适配器可能没实现探活
+            hf = getattr(adapter, "health", None)
             if hf and not hf():
                 self._json({"error": "自定义项目服务不在线（health() 返回失败）",
                             "hint": "检查服务是否已启动；若为进程内适配器可实现 health() 返回 True"}, 409)
                 return
 
+        level = params["level"]
         judge = load_judge_from_env() if level != "L0" else None
         judge_note = ""
         if level != "L0":
             if judge is None:
                 judge_note = "未配置 EVAL_MODEL_*，P2 语义判分全部跳过（P1 照常跑）"
-            elif force_uncalibrated:
-                judge.mark_calibrated()       # 显式放行，仅本地演示；生产必须跑金标校准
-                judge_note = "⚠ 未校准 judge 已被手动放行（仅供演示，生产禁止）"
+            elif params["force_uncalibrated"]:
+                # 能走到这里说明 EVAL_ENV 是 local/demo，服务端策略已放行。
+                judge.mark_calibrated()
+                judge_note = "⚠ 未校准 judge 已被手动放行（仅本地演示，生产禁止）"
             else:
                 judge_note = "judge 未通过金标校准，语义断言跳过并在报告标注"
 
         try:
-            if not _read_cases(Path(meta["path"])):
+            if not _read_cases(eval_path):
                 self._json({"error": "评估集还没有用例。先在「用例维护」里添加用例，再跑批",
                             "hint": "用例维护面板：选这个评估集 → 新增用例 → 保存"}, 400)
                 return
-            cases = load_evalset(meta["path"])
+            cases = load_evalset(str(eval_path))
             report = BatchRunner(adapter, judge=judge).run_all(
-                cases, level=level, dataset=dataset, env=env)
-            from reviewer_metrics import validate_feedback
-            report.review_feedback = validate_feedback(review_feedback)
-            report.review_history = review_history
+                cases, level=level, dataset=params["dataset"], env=params["env"])
+            report.review_feedback = validate_feedback_against_report(
+                params["review_feedback"], report)
+            report.review_history = params["review_history"]
+        except ValueError as e:                           # noqa: BLE001
+            self._json({"error": str(e)}, 400)
+            return
         except Exception as e:                            # noqa: BLE001
+            log.exception("[req=%s] 跑批失败", self.request_id)
             self._json({"error": f"跑批失败: {e}"}, 500)
             return
 
-        # 执行轨迹自动落快照（JSONL 追加，按评估集分文件）——回放留档用
+        # 执行轨迹自动落快照：失败不再静默吞掉，记 logging + 响应标注。
+        snapshot_error = ""
         try:
-            snap_dir = WEBUI_DIR / "snapshots"
-            if not snap_dir.is_dir():                     # 本机 Python 的 mkdir 补丁有坑，不用 exist_ok
-                snap_dir.mkdir()
+            _ensure_dir(SNAPSHOTS_DIR)
             snap_name = re.sub(r"[^\w\u4e00-\u9fff.-]", "_", evalset_id)
-            write_snapshots(snap_dir / f"{snap_name}.jsonl", report)
-        except Exception:                                 # noqa: BLE001
-            pass                                          # 快照失败不阻塞跑批结果
+            with _FILE_LOCK:
+                write_snapshots(SNAPSHOTS_DIR / f"{snap_name}.jsonl", report)
+        except Exception as e:                            # noqa: BLE001
+            snapshot_error = f"快照写入失败: {e}"
+            log.error("[req=%s] %s", self.request_id, snapshot_error, exc_info=True)
 
-        gate_ok, reasons = gate_decision(report, baseline_rate=baseline,
-                                         signoffs=signoffs)
-        payload = serialize_report(report, gate_ok, reasons, baseline)
+        gate_ok, reasons = gate_decision(report, baseline_rate=params["baseline"],
+                                         signoffs=params["signoffs"])
+        payload = serialize_report(report, gate_ok, reasons, params["baseline"])
         payload["level"] = level
         payload["judge_note"] = judge_note
-        # 零漏审：把完整待审队列交给前端，未签核项已在门禁理由里点名。
-        # 不自动落盘，避免覆盖人工已填写的签核文件。
-        payload["review_queue"] = build_review_queue(report, signoffs)
+        payload["review_queue"] = build_review_queue(report, params["signoffs"])
         payload["review_stats"] = review_stats(payload["review_queue"])
-        # 失败样本回流：跑完就能把 Bad Case 导成候选回归样本，
-        # 人工确认后经 /api/failures/promote 回灌评估集（闭环第 5 环）
         payload["failures"] = collect_failures(report)
-        if export_failures_flag:
-            fp = WEBUI_DIR / "failures.json"
-            export_failures(fp, report)
-            payload["failures_path"] = str(fp)
+
+        failures_error = ""
+        if params["export_failures"]:
+            try:
+                _atomic_write_json(FAILURES_FILE, payload["failures"])
+                payload["failures_path"] = str(FAILURES_FILE)
+            except Exception as e:                        # noqa: BLE001
+                failures_error = f"失败样本导出失败: {e}"
+                log.error("[req=%s] %s", self.request_id, failures_error, exc_info=True)
+        payload["snapshot_error"] = snapshot_error or None
+        payload["warnings"] = [x for x in (snapshot_error, failures_error) if x]
         self._json(payload)
 
     def _handle_promote(self, body: dict) -> None:
         """POST /api/failures/promote：把确认过的失败样本回灌到已注册评估集。"""
         try:
             path = resolve_evalset_path(body.get("path", ""))
-            src = body.get("failures_path") or str(WEBUI_DIR / "failures.json")
+            # failures_path 必须落在控制台目录内，不能读任意文件。
+            src = _resolve_within(
+                str(body.get("failures_path") or FAILURES_FILE),
+                (WEBUI_DIR.resolve(),), must_exist=True, suffix=".json",
+                label="failures_path")
             ids = body.get("ids") or None
             if ids is not None and not isinstance(ids, list):
                 raise ValueError("ids 应为数组")
             overwrite = bool(body.get("overwrite", False))
-            out, added = promote_failures(src, path, ids=ids, overwrite=overwrite)
+            # harness.promote_failures 内部用固定 .json.promote.tmp，锁住同进程并发。
+            with _FILE_LOCK:
+                out, added = promote_failures(str(src), str(path), ids=ids,
+                                              overwrite=overwrite)
         except ValueError as e:                           # noqa: BLE001
             self._json({"error": str(e)}, 400)
             return
         except Exception as e:                            # noqa: BLE001
+            log.exception("[req=%s] 回灌失败", self.request_id)
             self._json({"error": f"回灌失败: {e}"}, 500)
             return
         self._json({"ok": True, "added": added, "out": str(out),
                     "note": "默认另存为 <name>.promoted.json，未覆盖原评估集"
                             if not overwrite else "已原地回灌到评估集"})
 
-
     def do_PUT(self):
+        if not self._guard():
+            return
         parsed = urlparse(self.path)
         if parsed.path != "/api/cases":
             self._json({"error": "not found"}, 404)
             return
+        body = self._read_json()
+        if body is None:
+            return
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             p = resolve_evalset_path(body.get("path", ""))
             cases = _read_cases(p)
             old_id = str(body.get("id") or "")
@@ -733,6 +1219,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "id": new_case["id"]})
 
     def do_DELETE(self):
+        if not self._guard():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/cases":
             qs = parse_qs(parsed.query)
@@ -779,10 +1267,24 @@ def _safe_datasets(path: str) -> dict[str, int]:
 
 
 def main() -> None:
-    port = 8900
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    port = int(os.environ.get("AGENT_EVAL_WEBUI_PORT", "8900"))
+    token = current_token()
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print("=" * 72)
     print(f"Agent 评测控制台 → http://127.0.0.1:{port}  (Ctrl+C 退出)")
-    server.serve_forever()
+    print(f"{TOKEN_HEADER}: {token}")
+    print("请把上面的 Token 粘贴到页面顶部输入框；所有 API 请求都会校验该 Token。")
+    print("=" * 72, flush=True)
+    log.info("WebUI 启动 port=%s（Token 仅打印到本终端，不写入日志/页面）", port)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
 
 
 if __name__ == "__main__":

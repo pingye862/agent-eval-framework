@@ -37,6 +37,10 @@ class NeedReviewJudge:
 def _case(cid="c1", **kw):
     query = kw.pop("query", "q")
     severity = kw.pop("severity", "major")
+    if not any(k in kw for k in ("must_call", "must_not_call", "response_contains",
+                                 "state_after", "judge_criteria", "tool_result_used",
+                                 "output_grounded_in", "turns")):
+        kw["must_not_call"] = [{"tool": "__never__"}]
     return EvalCase(case_id=cid, query=query, severity=severity, **kw)
 
 
@@ -89,7 +93,7 @@ def test_undetermined_enters_queue():
 def test_flaky_enters_queue_even_without_unverified_assertions():
     o = CaseOutcome(_case("f1"), AgentRun(query="q", final_output="ok"),
                     [AssertionResult("response_contains", True, "")],
-                    True, None, None, pass_runs=1, total_runs=2)
+                    None, None, pass_runs=1, total_runs=2)
     assert o.flaky and o.review_required
     assert any("flaky" in x for x in o.review_reasons)
 

@@ -48,8 +48,10 @@ def test_invalid_severity_rejected(tmp_path):
 
 def test_duplicate_id_rejected(tmp_path):
     p = _write(tmp_path, [
-        {"id": "c1", "query": "q", "severity": "major"},
-        {"id": "c1", "query": "q2", "severity": "major"},
+        {"id": "c1", "query": "q", "severity": "major",
+         "response_contains": ["x"]},
+        {"id": "c1", "query": "q2", "severity": "major",
+         "response_contains": ["x"]},
     ])
     with pytest.raises(ValueError, match="id 重复"):
         load_evalset(p)

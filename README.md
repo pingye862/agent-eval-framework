@@ -32,10 +32,15 @@ docs/                     小白上手指南（getting-started-zh.md）+ 测试�
 
 **模块定位（重要）**：主链路是 `harness.py`（P1 断言 + 批量执行 + 归因 + 门禁）与
 `judge.py`（P2 语义判分 + 金标校准统计）。`coverage.py` / `report.py` 经门面
-`agent_eval_lib.py` 暴露，`replay.py` 的四档阈值被 `compare_reports` 复用。
+`agent_eval_lib.py` 暴露，`replay.py` 的四档阈值被 `compare_reports` 复用
+（promote 需样本量 ≥30 且两侧 Wilson 95%CI 不重叠，样本不足 / CI 重叠一律 hold）。
 另有库内可复用、但未接 CLI 的组件：`SnapshotStore` / `GateVerdict`
 （`replay.py` / `models.py`）与 `render_run_report_html`（`report.py`）——
 它们不是死代码，但也不在主跑批链路上，不要误以为「每个模块都在主链路上」。
+
+**包导入**：仓库自带 `pyproject.toml`（项目名 `agent_eval`），也可直接在仓库根
+`import agent_eval.harness` 或 `from agent_eval import agent_eval_lib`；
+包入口与 examples CLI 的顶层互导互相兼容，两种方式拿到的是同一批模块对象。
 
 ## 快速开始
 
@@ -56,7 +61,7 @@ cd webui && python3 server.py   # http://127.0.0.1:8900
 cd agent_eval/examples/universal_cases && python3 run_eval.py -v
 ```
 
-单测：`python3 -m pytest agent_eval/tests/ -q`（230 条，含 Web 控制台 API、数据飞轮闭环与门禁可靠性回归；数字以 `--collect-only` 为准）。每条用例验证什么，见 [docs/test-inventory.md](docs/test-inventory.md)。
+单测：`python3 -m pytest agent_eval/tests/ -q`（含 Web 控制台 API、数据飞轮闭环与门禁可靠性回归；测试条数随提交动态变化，以 `python3 -m pytest agent_eval/tests/ --collect-only -q` 实测为准，文档不写死数字）。每条用例验证什么，见 [docs/test-inventory.md](docs/test-inventory.md)。
 
 ## 通用案例库：一套用例跑任何系统
 
