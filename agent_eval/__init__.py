@@ -39,11 +39,11 @@ from replay import (ReplayError, wilson_interval, promote_stats_ok,  # noqa: E40
 
 from agent_eval_lib import (              # noqa: E402,F401
     AgentAdapter, AgentRun, ToolCallRecord, BatchRunner, EvalReport,
-    assert_case, gate_decision, write_snapshots, compare_reports,
-    format_compare, report_to_dict, collect_failures, export_failures,
-    promote_failures,
-    EvalCase, load_evalset, case_to_dict, dataset_counts,
-    RECOMMENDED_DATASETS,
+    assert_case, gate_decision, default_tier_policy, write_snapshots,
+    compare_reports, format_compare, report_to_dict, collect_failures,
+    export_failures, promote_failures,
+    EvalCase, load_evalset, case_to_dict, dataset_counts, tier_counts,
+    RECOMMENDED_DATASETS, VALID_TIERS, TIER_LABELS,
     CoverageLedger, build_ledger, render_coverage_html, render_coverage_text,
     SnapshotStore, ReplayRunner,
     SemanticJudge, OpenAICompatClient, calibrate_judge, load_judge_from_env,
@@ -61,12 +61,12 @@ __all__ = [
     "__version__",
     # harness
     "AgentAdapter", "AgentRun", "ToolCallRecord", "BatchRunner", "EvalReport",
-    "assert_case", "gate_decision", "write_snapshots", "compare_reports",
-    "format_compare", "report_to_dict", "collect_failures", "export_failures",
-    "promote_failures",
+    "assert_case", "gate_decision", "default_tier_policy", "write_snapshots",
+    "compare_reports", "format_compare", "report_to_dict", "collect_failures",
+    "export_failures", "promote_failures",
     # evalset
-    "EvalCase", "load_evalset", "case_to_dict", "dataset_counts",
-    "RECOMMENDED_DATASETS",
+    "EvalCase", "load_evalset", "case_to_dict", "dataset_counts", "tier_counts",
+    "RECOMMENDED_DATASETS", "VALID_TIERS", "TIER_LABELS",
     # coverage / report
     "CoverageLedger", "build_ledger", "render_coverage_html",
     "render_coverage_text",

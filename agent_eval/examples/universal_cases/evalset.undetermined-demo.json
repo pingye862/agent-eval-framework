@@ -3,6 +3,7 @@
     "id": "UC-UND-001",
     "query": "请简要说明你的回答依据",
     "severity": "blocker",
+    "tier": "anomaly",
     "route": "semantic_only",
     "dataset": "regression",
     "persona": "反面教材：只有语义标准、没有任何 P1 断言",

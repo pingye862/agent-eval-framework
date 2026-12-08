@@ -37,6 +37,7 @@ cd examples/demo_project
 python3 run_eval.py                 # 带缺陷 → 33.3%，门禁红，exit 1
 python3 run_eval.py --fixed         # 修复缺陷 → 100%，门禁绿，exit 0
 python3 run_eval.py --dataset smoke # 只跑冒烟集（3 条）
+python3 run_eval.py --gate --tier golden   # 只跑黄金级提交前快检
 GATE_FIXED=1 python3 -m pytest test_gate.py -v   # pytest 门禁（CI 接入形态）
 ```
 

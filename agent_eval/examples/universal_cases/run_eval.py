@@ -37,7 +37,7 @@ for p in (_SRC, HERE):
         sys.path.insert(0, p)
 
 from agent_eval_lib import (BatchRunner, load_evalset, gate_decision,  # noqa: E402
-                            load_judge_from_env, report_to_dict,
+                            default_tier_policy, load_judge_from_env, report_to_dict,
                             compare_reports, format_compare, export_failures,
                             build_review_queue, export_review_queue,
                             load_signoffs, review_stats,
@@ -61,8 +61,14 @@ def main() -> int:
                     help="评估集 JSON（默认本目录 evalset.json）")
     ap.add_argument("--dataset", default=None,
                     help="只跑指定分层：smoke / regression / baseline")
+    ap.add_argument("--tier", default=None,
+                    help="只跑场景价值分层（golden / anomaly / adversarial，逗号分隔）")
+    ap.add_argument("--allow-undeclared-tier", action="store_true",
+                    help="允许评估集不显式声明 tier（默认拒绝）")
     ap.add_argument("--level", default="L0", choices=["L0", "L1", "L2"],
                     help="评测层级：L0 只 P1 规则断言；L1/L2 加 P2 语义判分")
+    ap.add_argument("--repeat", type=int, default=3,
+                    help="每条用例复跑次数（默认 3，满足安全对抗级最低复跑要求）")
     ap.add_argument("--env", default=None, help="环境标识（默认读 EVAL_ENV，再兜底 local）")
     ap.add_argument("--gate", action="store_true",
                     help="显式门禁模式（退出码始终由门禁判定决定：0 放行 / 1 拦截）")
@@ -97,6 +103,15 @@ def main() -> int:
     args = ap.parse_args()
     if args.max_review_cycles < 1:
         ap.error("--max-review-cycles 必须 ≥ 1")
+    if args.repeat < 1:
+        ap.error("--repeat 必须 ≥ 1")
+    tiers = ([x.strip() for x in str(args.tier).split(",") if x.strip()]
+             if args.tier else None)
+    if tiers:
+        try:
+            default_tier_policy(tiers)
+        except ValueError as e:
+            ap.error(str(e))
     if args.export_incident_evalset:
         if not args.replay_incidents:
             ap.error("--export-incident-evalset 需要同时提供 --replay-incidents")
@@ -110,7 +125,8 @@ def main() -> int:
     if args.demo_undetermined and args.level == "L0":
         print("说明：该集合只有语义标准、没有 P1 断言，L0 下必然 undetermined。\n")
 
-    cases = load_evalset(evalset, dataset=args.dataset)
+    cases = load_evalset(evalset, dataset=args.dataset, tier=tiers,
+                         require_tier=not args.allow_undeclared_tier)
     print(f"评估集：{os.path.basename(evalset)} ｜ 用例：{len(cases)} 条")
     _print_dimensions(cases)
     proto = describe_protocol()
@@ -123,7 +139,9 @@ def main() -> int:
         print("⚠ judge 未通过金标校准，语义判分跳过并标注（这是预期行为，不硬判）\n")
 
     report = BatchRunner(ReferenceAdapter(), judge=judge).run_all(
-        cases, level=args.level, dataset=args.dataset, env=args.env)
+        cases, level=args.level, dataset=args.dataset, env=args.env,
+        repeat=args.repeat)
+    report.tier_policy = default_tier_policy(tiers)
     if args.review_feedback:
         report.review_feedback = load_review_feedback(args.review_feedback)
     if args.review_history:

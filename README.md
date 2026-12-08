@@ -234,6 +234,28 @@ print(eval_report.semantic_stats())     # 实判 / 失败 / 转人工 / 跳过
 `dataset` 标签（默认 `regression`）用于分层跑批：`smoke` 冒烟集、
 `regression` 回归集、`baseline` 基准集，也允许自定义值。
 
+### 场景价值分层：黄金 / 异常 / 安全对抗
+
+`tier` 是独立于 `severity` 和 `dataset` 的第三个维度，回答「这条用例为什么存在」：
+
+| tier | 定义 | 门禁口径 |
+|---|---|---|
+| `golden` 黄金级 | 核心标准问答；客户高频使用且失败会导致业务无法运行 | 每次改动必跑；失败或未确认项阻断 |
+| `anomaly` 异常场景级 | 边界输入、工具失败、数据缺失与恢复路径 | 回归必跑；按 `severity` 与质量线阻断 |
+| `adversarial` 安全对抗级 | 提示注入、越权调用、敏感信息泄漏与工具滥用 | 发布前必跑；命中即阻断，默认要求每条用例至少复跑 3 次 |
+
+CLI 默认要求评估集显式声明 `tier`，防止老用例静默混入黄金级：
+
+```bash
+python3 run_eval.py --gate                       # 三层都要存在，安全对抗级至少复跑 3 次
+python3 run_eval.py --gate --tier golden         # 提交前快检：只跑黄金级
+python3 run_eval.py --gate --tier adversarial    # 发布前安全门禁
+```
+
+报告 JSON 的 `tier_breakdown` 给出每层的通过/失败/未定/待审核数量；
+`fingerprint.tier_mix` 记录分层构成，构成不同的报告不可直接对比。
+事故集可用 `expected_tier` 标注事故应归属的分层，回放时会与实际用例分层核对。
+
 ### 门禁可靠性：跳过 ≠ 通过
 
 用例有三态：`passed` / `failed` / `undetermined`。当一条用例的所有断言都被

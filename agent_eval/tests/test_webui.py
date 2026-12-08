@@ -545,7 +545,7 @@ def test_run_demo_still_works_with_token(live_server, tmp_path, monkeypatch):
         httpd, "POST", "/api/run", token=token,
         body={"evalset": "demo", "adapter": "demo", "fixed": True,
               "baseline": 1.0, "level": "L0", "export_failures": False})
-    assert status == 200 and len(payload["cases"]) == 9
+    assert status == 200 and len(payload["cases"]) == 10
     assert hdrs.get("x-request-id")
     assert (tmp_path / "snapshots" / "demo.jsonl").exists()
 

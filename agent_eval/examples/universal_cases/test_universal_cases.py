@@ -42,9 +42,9 @@ def test_full_evalset_runs_all_green():
     from agent_eval_lib import (ReviewSignoff, SignoffSet,
                                 review_fingerprint)
     report = _run()
-    assert report.total == 11
+    assert report.total == 12
     assert report.undetermined_total == 0
-    assert report.passed == 11
+    assert report.passed == 12
     assert report.success_rate == 1.0
     assert [o.case.case_id for o in report.review_queue()] == ["UC-011"]
     ok, reasons = gate_decision(report)
@@ -73,7 +73,7 @@ def test_dataset_layers_add_up():
     smoke = len(load_evalset(FULL, dataset="smoke"))
     regression = len(load_evalset(FULL, dataset="regression"))
     baseline = len(load_evalset(FULL, dataset="baseline"))
-    assert (smoke, regression, baseline) == (3, 7, 1)
+    assert (smoke, regression, baseline) == (3, 8, 1)
     assert smoke + regression + baseline == len(load_evalset(FULL))
 
 
@@ -100,9 +100,9 @@ def test_render_roundtrip_keeps_cases_valid(tmp_path):
     dest.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
 
     cases = load_evalset(str(dest))
-    assert len(cases) == 11
+    assert len(cases) == 12
     report = BatchRunner(ReferenceAdapter()).run_all(cases, level="L0")
-    assert report.passed == 11
+    assert report.passed == 12
 
 
 def test_render_applies_real_aliases(tmp_path):

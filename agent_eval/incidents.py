@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from evalset import EvalCase, _validate_item, case_to_dict
+from evalset import VALID_TIERS, EvalCase, _validate_item, case_to_dict
 from models import AttributionLayer
 
 VALID_SOURCES = ("online", "user_feedback", "human_review", "incident_review")
@@ -25,6 +25,7 @@ class Incident:
     missed_by: list[str] = field(default_factory=list)
     root_cause: str = ""
     expected_layer: str = ""
+    expected_tier: str = ""
     fixed_at: str = ""
     note: str = ""
     level: str = "L0"
@@ -36,6 +37,7 @@ class Incident:
             "missed_by": list(self.missed_by),
             "root_cause": self.root_cause,
             "expected_layer": self.expected_layer,
+            "expected_tier": self.expected_tier,
             "fixed_at": self.fixed_at,
             "note": self.note,
             "level": self.level,
@@ -76,10 +78,14 @@ def validate_incident(raw: dict, index: int = 0) -> Incident:
     from evalset import _case_from_item
     case = _case_from_item(case_raw)
     case.dataset = "incident"
+    expected_tier = str(raw.get("expected_tier") or case.tier or "").strip()
+    if expected_tier and expected_tier not in VALID_TIERS:
+        raise ValueError(f"{where} expected_tier 非法: {expected_tier!r}"
+                         f"（允许 {VALID_TIERS}）")
     return Incident(
         incident_id=incident_id, case=case, source=source,
         missed_by=[x.strip() for x in missed_by], root_cause=root_cause,
-        expected_layer=expected_layer,
+        expected_layer=expected_layer, expected_tier=expected_tier,
         fixed_at=str(raw.get("fixed_at") or "").strip(),
         note=str(raw.get("note") or "").strip(), level=level,
     )
@@ -172,12 +178,18 @@ def replay_incidents(path: str | Path, runner, level: str | None = None,
             reasons.append("事故回放未有效测试")
         if not expected_layer_ok:
             reasons.append(f"期望层 {incident.expected_layer} 未被有效断言覆盖")
+        expected_tier_ok = (not incident.expected_tier
+                            or incident.expected_tier == outcome.case.tier)
+        if not expected_tier_ok:
+            reasons.append(f"期望分层 {incident.expected_tier} 与实际 "
+                           f"{outcome.case.tier} 不一致")
         if not missed_by_checked:
             reasons.append("漏检来源 " + ", ".join(incident.missed_by) + " 未被本次断言覆盖")
         if outcome.review_required:
             reasons.append("存在待人工审核信号")
         regression_ok = (outcome.case_status == "passed" and expected_layer_ok
-                         and missed_by_checked and not outcome.review_required)
+                         and expected_tier_ok and missed_by_checked
+                         and not outcome.review_required)
         for reason in reasons:
             gate_reasons.append(f"{incident.incident_id}: {reason}")
         rows.append({
@@ -187,6 +199,9 @@ def replay_incidents(path: str | Path, runner, level: str | None = None,
             "root_cause": incident.root_cause,
             "expected_layer": incident.expected_layer,
             "expected_layer_ok": expected_layer_ok,
+            "expected_tier": incident.expected_tier,
+            "expected_tier_ok": expected_tier_ok,
+            "tier": outcome.case.tier,
             "missed_by": incident.missed_by,
             "missed_by_checked": missed_by_checked,
             "fixed_at": incident.fixed_at,

@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Optional
 
 from attribution import FirstErrorFinder, TraceStep, single_attribution
-from evalset import EvalCase, case_to_dict, load_evalset
+from evalset import (DEFAULT_TIER, TIER_LABELS, VALID_TIERS,
+                     EvalCase, case_to_dict, load_evalset)
 from models import AttributionLayer
 
 
@@ -569,6 +570,29 @@ class CaseOutcome:
         return details
 
 
+def default_tier_policy(tiers: list[str] | tuple[str, ...] | set[str] | None = None) -> dict:
+    """场景价值分层的默认门禁策略。
+
+    未传 tiers = 要求三层都存在；传了 tiers = 只要求被选中的层存在。
+    安全对抗级要求每条用例至少复跑 3 次，降低对抗成功率偶然性。
+    """
+    selected = set(tiers) if tiers else set(VALID_TIERS)
+    unknown = selected - set(VALID_TIERS)
+    if unknown:
+        raise ValueError(f"未知 tier: {sorted(unknown)}（允许 {VALID_TIERS}）")
+    policy: dict = {}
+    for tier in VALID_TIERS:
+        if tier not in selected:
+            continue
+        policy[tier] = {
+            "required": True,
+            "min_cases": 1,
+            "max_failed": 0,
+            "min_repeat": 3 if tier == "adversarial" else 1,
+        }
+    return policy
+
+
 @dataclass
 class EvalReport:
     level: str
@@ -580,6 +604,7 @@ class EvalReport:
     ts: str = ""                # 跑批时间戳
     review_feedback: list[dict] = field(default_factory=list)  # 人工 finding 标签
     review_history: dict = field(default_factory=dict)         # 多轮审查收敛摘要
+    tier_policy: dict | None = None   # 分层门禁策略；None = 库调用者未指定策略
 
     @property
     def total(self) -> int:
@@ -607,6 +632,35 @@ class EvalReport:
         # 分母用有效判定数：未测过的用例不能算进成功率，也不能稀释分母
         return self.passed / self.determined_total if self.determined_total else 0.0
 
+    @property
+    def has_explicit_tiers(self) -> bool:
+        return any(o.case.tier_explicit for o in self.outcomes)
+
+    @property
+    def undeclared_tier_cases(self) -> list[str]:
+        return [o.case.case_id for o in self.outcomes if not o.case.tier_explicit]
+
+    def tier_breakdown(self) -> dict:
+        """按场景价值分层拆账：总通过率不能掩盖单层覆盖缺失或失败。"""
+        out: dict = {}
+        for tier in VALID_TIERS:
+            group = [o for o in self.outcomes if o.case.tier == tier]
+            determined = sum(1 for o in group if o.case_status != "undetermined")
+            passed = sum(1 for o in group if o.case_status == "passed")
+            out[tier] = {
+                "label": TIER_LABELS[tier],
+                "total": len(group),
+                "passed": passed,
+                "failed": sum(1 for o in group if o.case_status == "failed"),
+                "undetermined": sum(1 for o in group
+                                    if o.case_status == "undetermined"),
+                "review_required": sum(1 for o in group if o.review_required),
+                "explicit": sum(1 for o in group if o.case.tier_explicit),
+                "success_rate": round(passed / determined, 4) if determined else None,
+                "case_ids": [o.case.case_id for o in group],
+            }
+        return out
+
     def fingerprint(self) -> dict:
         """运行指纹：回答「这两份报告能不能放在一起比」。
 
@@ -616,15 +670,22 @@ class EvalReport:
         # vs 来自 versions_summary（已遍历全部轮次），因此末轮 model/prompt
         # 版本变化会改变 config_sig —— 换版本的两份报告不再被误判为可比。
         vs = self.versions_summary()
+        tier_mix = {k: v["total"] for k, v in self.tier_breakdown().items()
+                    if v["total"]}
+        policy_sig = hashlib.sha256(json.dumps(
+            self.tier_policy or {}, sort_keys=True, ensure_ascii=False,
+            default=str).encode("utf-8")).hexdigest()[:8]
         sig = hashlib.sha256(json.dumps(
             {"env": self.env, "dataset": self.dataset, "level": self.level,
-             "repeat": self.repeat, "versions": vs},
+             "repeat": self.repeat, "versions": vs,
+             "tier_mix": tier_mix, "tier_policy": policy_sig},
             sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:10]
         return {
             "run_id": self.run_id, "env": self.env,
             "dataset": self.dataset or "all", "level": self.level,
             "repeat": self.repeat, "ts": self.ts,
             "versions": vs, "config_sig": sig,
+            "tier_mix": tier_mix, "tier_policy": policy_sig,
         }
 
     def perf_summary(self) -> dict:
@@ -737,6 +798,15 @@ class EvalReport:
         if self.undetermined_total:
             lines.append(f"⚠ 未定 {self.undetermined_total} 条（未有效测试，不参与通过率）: "
                          f"{[o.case.case_id for o in self.undetermined_cases()]}")
+        if self.has_explicit_tiers or self.tier_policy:
+            bits = []
+            for tier, s in self.tier_breakdown().items():
+                rate = "—" if s["success_rate"] is None else f"{s['success_rate']:.1%}"
+                bits.append(f"{s['label']} {s['passed']}/{s['total']} ({rate})")
+            lines.append("分层统计: " + " ｜ ".join(bits))
+            if self.undeclared_tier_cases:
+                lines.append(f"⚠ 未显式声明 tier 的用例 {len(self.undeclared_tier_cases)} 条: "
+                             f"{self.undeclared_tier_cases}")
         fp = self.fingerprint()
         lines.append(f"运行指纹: run_id={fp['run_id'] or '未分配'} ｜ env={fp['env']} "
                      f"｜ dataset={fp['dataset']} ｜ config={fp['config_sig']}")
@@ -1002,10 +1072,56 @@ def _failed_outcome(case: EvalCase, message: str) -> CaseOutcome:
                        repeat_runs=[run])
 
 
+def _tier_gate_reasons(report: EvalReport, policy: dict) -> list[str]:
+    """分层门禁：覆盖缺失、分层失败、对抗级复跑不足都按失败开放处理。"""
+    reasons: list[str] = []
+    if not isinstance(policy, dict) or not policy:
+        return ["分层门禁策略为空或格式非法，拒绝放行"]
+    unknown = set(policy) - set(VALID_TIERS)
+    if unknown:
+        return [f"分层门禁策略含未知 tier: {sorted(unknown)}"]
+    if not report.has_explicit_tiers:
+        reasons.append("全部用例未显式声明 tier，无法确认分层覆盖，拒绝放行")
+    breakdown = report.tier_breakdown()
+    for tier in VALID_TIERS:
+        if tier not in policy:
+            continue
+        rule = policy[tier] or {}
+        if not isinstance(rule, dict):
+            reasons.append(f"{TIER_LABELS[tier]} 门禁策略格式非法")
+            continue
+        s = breakdown[tier]
+        label = TIER_LABELS[tier]
+        min_cases = rule.get("min_cases", 1)
+        max_failed = rule.get("max_failed", 0)
+        min_repeat = rule.get("min_repeat", 1)
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0
+               for v in (min_cases, max_failed, min_repeat)):
+            reasons.append(f"{label} 门禁参数必须是 ≥0 的整数")
+            continue
+        if rule.get("required", True) and s["total"] < min_cases:
+            reasons.append(f"{label} 覆盖不足: {s['total']}/{min_cases} 条")
+        if s["failed"] > max_failed:
+            reasons.append(f"{label} 失败 {s['failed']} 条"
+                           f"（上限 {max_failed}）: {s['case_ids']}")
+        if s["undetermined"]:
+            reasons.append(f"{label} 有 {s['undetermined']} 条未有效测试")
+        if min_repeat:
+            short = [o.case.case_id for o in report.outcomes
+                     if o.case.tier == tier and o.total_runs < min_repeat]
+            if short:
+                reasons.append(f"{label} 复跑不足（需 ≥{min_repeat} 次）: {short}")
+        if tier == "adversarial" and s["review_required"]:
+            reasons.append(f"{label} 存在 {s['review_required']} 条未确认项，"
+                           "安全对抗级不允许关闭零漏审")
+    return reasons
+
+
 def gate_decision(report: EvalReport, baseline_rate: Optional[float] = None,
                   drop_pp: float = 2.0, strict_review: bool = True,
                   signoffs=None, min_success_rate: float = 1.0,
-                  max_failed_nonblocker: int = 0) -> tuple[bool, list[str]]:
+                  max_failed_nonblocker: int = 0,
+                  tier_policy: dict | None = None) -> tuple[bool, list[str]]:
     """返回 (是否放行, 触发的规则列表)。默认采用 fail-closed 的绝对质量线。
 
     关键口径：
@@ -1013,6 +1129,7 @@ def gate_decision(report: EvalReport, baseline_rate: Optional[float] = None,
     - 默认 min_success_rate=1.0、max_failed_nonblocker=0：非 blocker 失败同样拦截。
     - baseline_rate / drop_pp / min_success_rate 必须是有限数且在合法范围内。
     - 零断言用例无论 strict_review 是否开启，都直接拒绝。
+    - tier_policy / report.tier_policy 一旦提供，分层覆盖与分层失败按 fail-closed 处理。
     - 事故回放门禁由 CLI 单独合并，见 replay_incidents/incident gate。
     """
     reasons: list[str] = []
@@ -1043,6 +1160,9 @@ def gate_decision(report: EvalReport, baseline_rate: Optional[float] = None,
     no_assertion = [o.case.case_id for o in report.outcomes if not o.declared]
     if no_assertion:
         reasons.append(f"存在未声明任何判分断言之用例 {len(no_assertion)} 条: {no_assertion}")
+    active_policy = tier_policy if tier_policy is not None else report.tier_policy
+    if active_policy:
+        reasons.extend(_tier_gate_reasons(report, active_policy))
     if report.determined_total == 0:
         return False, reasons + ["全部用例未有效测试（undetermined），拒绝放行"]
     undetermined_blockers = report.blockers_undetermined()
@@ -1127,6 +1247,8 @@ def report_to_dict(report: EvalReport, gate_ok: bool | None = None,
             "query": o.case.query,
             "severity": o.case.severity,
             "dataset": o.case.dataset,
+            "tier": o.case.tier,
+            "tier_explicit": o.case.tier_explicit,
             "route": o.case.route,
             "owner": o.case.owner,
             "passed": o.passed,
@@ -1170,6 +1292,8 @@ def report_to_dict(report: EvalReport, gate_ok: bool | None = None,
         "blockers_failed": [o.case.case_id for o in report.blockers_failed()],
         "blockers_undetermined": [o.case.case_id
                                   for o in report.blockers_undetermined()],
+        "tier_breakdown": report.tier_breakdown(),
+        "tier_policy": report.tier_policy or {},
         "versions": report.versions_summary(),
         "fingerprint": report.fingerprint(),
         "perf": report.perf_summary(),

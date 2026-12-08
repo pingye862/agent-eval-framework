@@ -24,8 +24,8 @@ import argparse
 import json
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from agent_eval_lib import (BatchRunner, gate_decision, load_evalset,
-                            load_judge_from_env, build_ledger,
+from agent_eval_lib import (BatchRunner, gate_decision, default_tier_policy,
+                            load_evalset, load_judge_from_env, build_ledger,
                             render_coverage_html, render_coverage_text,
                             report_to_dict, compare_reports, format_compare,
                             export_failures, promote_failures,
@@ -48,12 +48,18 @@ def main() -> int:
                     help="历史基线成功率（0~1），用于下降判定")
     ap.add_argument("--level", default="L0", choices=["L0", "L1", "L2"],
                     help="评测层级：L0 只 P1；L1/L2 加 P2 语义判分（需 EVAL_MODEL_*）")
+    ap.add_argument("--repeat", type=int, default=3,
+                    help="每条用例复跑次数（默认 3，满足安全对抗级最低复跑要求）")
     ap.add_argument("--force-uncalibrated", action="store_true",
                     help="仅本地演示：未做金标校准也放行 judge。生产环境禁止使用")
     ap.add_argument("--coverage", action="store_true",
                     help="生成覆盖账本审计报告 coverage.html")
     ap.add_argument("--dataset", default=None,
                     help="只跑指定数据集标签（smoke / regression / baseline，可自定义）")
+    ap.add_argument("--tier", default=None,
+                    help="只跑场景价值分层（golden / anomaly / adversarial，逗号分隔）")
+    ap.add_argument("--allow-undeclared-tier", action="store_true",
+                    help="允许评估集不显式声明 tier（默认拒绝，防止静默混入黄金级）")
     ap.add_argument("--env", default=None,
                     help="环境标识（默认读 EVAL_ENV，再兜底 local）；不同环境报告不可比")
     ap.add_argument("--report-json", default=None,
@@ -91,6 +97,15 @@ def main() -> int:
 
     if args.max_review_cycles < 1:
         ap.error("--max-review-cycles 必须 ≥ 1")
+    if args.repeat < 1:
+        ap.error("--repeat 必须 ≥ 1")
+    tiers = ([x.strip() for x in str(args.tier).split(",") if x.strip()]
+             if args.tier else None)
+    if tiers:
+        try:
+            default_tier_policy(tiers)
+        except ValueError as e:
+            ap.error(str(e))
     if args.export_incident_evalset:
         if not args.replay_incidents:
             ap.error("--export-incident-evalset 需要同时提供 --replay-incidents")
@@ -120,14 +135,16 @@ def main() -> int:
                 print("⚠ judge 未通过金标校准，P2 语义判分跳过并标注。"
                       "想看判分效果可加 --force-uncalibrated（仅限本地演示）")
 
-    cases = load_evalset(args.evalset, dataset=args.dataset)
+    cases = load_evalset(args.evalset, dataset=args.dataset, tier=tiers,
+                         require_tier=not args.allow_undeclared_tier)
     adapter_cls = __import__("adapter").ShoppingAgentAdapter
     # --fixed 不再改 agent.BUGS 全局（多线程跑批有竞态），改为按 context 注入
     context = ({"bugs": {k: False for k in __import__("agent").BUGS}}
                if args.fixed else None)
     report = BatchRunner(adapter_cls(), judge=judge).run_all(
         cases, level=args.level, context=context,
-        dataset=args.dataset, env=args.env)
+        dataset=args.dataset, env=args.env, repeat=args.repeat)
+    report.tier_policy = default_tier_policy(tiers)
     if args.review_feedback:
         report.review_feedback = load_review_feedback(args.review_feedback)
     if args.review_history:

@@ -82,9 +82,10 @@ _ADAPTER_DIR_STR = str(ADAPTERS_DIR.resolve())
 if _ADAPTER_DIR_STR not in sys.path:
     sys.path.insert(0, _ADAPTER_DIR_STR)
 
-from evalset import load_evalset, dataset_counts      # noqa: E402
+from evalset import (load_evalset, dataset_counts, tier_counts,  # noqa: E402
+                     VALID_TIERS)
 from harness import (BatchRunner, gate_decision, write_snapshots,   # noqa: E402
-                     AgentAdapter, AgentRun, ToolCallRecord,
+                     AgentAdapter, AgentRun, ToolCallRecord, default_tier_policy,
                      report_to_dict, collect_failures, export_failures,
                      promote_failures)
 from judge import load_judge_from_env                # noqa: E402
@@ -419,6 +420,13 @@ def _validate_case(case: dict, others: list[dict],
         case.pop("dataset", None)
     else:
         case["dataset"] = str(case["dataset"]).strip()
+    tier = str(case.get("tier") or "").strip()
+    if tier and tier not in VALID_TIERS:
+        raise ValueError(f"tier 只能是 {', '.join(VALID_TIERS)}")
+    if tier:
+        case["tier"] = tier
+    else:
+        case.pop("tier", None)
     if not str(case.get("route") or "").strip():
         case.pop("route", None)
     else:
@@ -675,6 +683,13 @@ def parse_run_body(body: dict) -> dict:
     dataset = body.get("dataset") or None
     if dataset is not None and not isinstance(dataset, (str, list)):
         raise ValueError("dataset 应为字符串或字符串数组")
+    tier = body.get("tier") or None
+    if tier is not None:
+        tiers = {tier} if isinstance(tier, str) else set(tier)
+        if not isinstance(tier, (str, list)) or not tiers \
+                or not tiers.issubset(VALID_TIERS):
+            raise ValueError(f"tier 应为 {', '.join(VALID_TIERS)} 的字符串或数组")
+        tier = sorted(tiers)
     env = body.get("env") or None
     if env is not None and (not isinstance(env, str)
                             or not re.match(r"^[\w.-]{1,32}$", env)):
@@ -701,7 +716,7 @@ def parse_run_body(body: dict) -> dict:
         "evalset_id": evalset_id, "adapter_kind": adapter_kind,
         "fixed": bool(body.get("fixed", False)), "baseline": baseline,
         "level": level, "force_uncalibrated": force_uncalibrated,
-        "dataset": dataset, "env": env,
+        "dataset": dataset, "tier": tier, "env": env,
         "export_failures": export_failures_flag,
         "review_feedback": review_feedback, "review_history": review_history,
         "signoffs": signoffs,
@@ -912,7 +927,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/meta":
             evalsets = {k: {**v, "cases": _safe_count(v["path"]),
-                            "datasets": _safe_datasets(v["path"])}
+                            "datasets": _safe_datasets(v["path"]),
+                            "tiers": _safe_tiers(v["path"])}
                         for k, v in EVALSETS.items()}
             adapters = dict(ADAPTERS)
             for p in load_projects():
@@ -924,6 +940,7 @@ class Handler(BaseHTTPRequestHandler):
                     "adapter_type": p.get("adapter_type"),
                     "cases": _safe_count(p.get("evalset") or ""),
                     "datasets": _safe_datasets(p.get("evalset") or ""),
+                    "tiers": _safe_tiers(p.get("evalset") or ""),
                 }
                 adapters[eid] = {"label": f"{p['name']}（{p.get('adapter_type')}）"}
             self._json({
@@ -1115,9 +1132,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "评估集还没有用例。先在「用例维护」里添加用例，再跑批",
                             "hint": "用例维护面板：选这个评估集 → 新增用例 → 保存"}, 400)
                 return
-            cases = load_evalset(str(eval_path))
+            cases = load_evalset(str(eval_path), dataset=params["dataset"],
+                                 tier=params["tier"], require_tier=True)
             report = BatchRunner(adapter, judge=judge).run_all(
-                cases, level=level, dataset=params["dataset"], env=params["env"])
+                cases, level=level, dataset=params["dataset"], env=params["env"],
+                repeat=3)
+            report.tier_policy = default_tier_policy(params["tier"])
             report.review_feedback = validate_feedback_against_report(
                 params["review_feedback"], report)
             report.review_history = params["review_history"]
@@ -1262,6 +1282,14 @@ def _safe_datasets(path: str) -> dict[str, int]:
     """显示用：各 dataset 标签的用例数（坏文件返回空字典）。"""
     try:
         return dataset_counts(path)
+    except Exception:                                     # noqa: BLE001
+        return {}
+
+
+def _safe_tiers(path: str) -> dict[str, int]:
+    """显示用：各场景价值分层的用例数（坏文件返回空字典）。"""
+    try:
+        return tier_counts(path)
     except Exception:                                     # noqa: BLE001
         return {}
 

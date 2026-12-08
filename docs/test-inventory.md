@@ -30,6 +30,7 @@ python3 -m pytest agent_eval/tests/test_harness.py -v      # 单文件逐条查�
 | `test_report.py` | 10 | 0 | **10** | 覆盖审计报告：账本构建、文本/HTML 渲染与转义 |
 | `test_replay.py` | 9 | 0 | **9** | 快照派生与四档回放判定 |
 | `test_evalset.py` | 9 | 0 | **9** | 用例集加载与字段校验 |
+| `test_tiers.py` | 动态 | 0 | 动态 | 黄金/异常/安全对抗分层：筛选、覆盖门禁、复跑要求、事故分层与 WebUI 校验 |
 | `test_attribution.py` | 7 | 0 | **7** | 首错定位与分层归因优先级 |
 | `test_coverage.py` | 5 | 0 | **5** | 覆盖率账本统计与审核规则 |
 | **合计** | 动态 | 动态 | 动态（以 `--collect-only` 实测为准） | — |
@@ -263,6 +264,20 @@ python3 -m pytest agent_eval/tests/test_harness.py -v      # 单文件逐条查�
 | `test_must_call_entry_rejected` | 1 | 必调工具条目写成字符串缺少工具键时加载被拒绝 |
 | `test_response_contains_non_string_rejected` | 1 | 响应包含列表混入数字等非字符串元素时加载被拒绝 |
 | `test_non_dict_item_rejected` | 1 | 评估集数组元素为字符串而非对象时加载被拒绝 |
+
+### `test_tiers.py`（动态）
+
+| 测试函数 | 验证内容 |
+|---|---|
+| `test_tier_filter_and_require_tier` | 按 tier 筛选取交集，require_tier 拒绝未显式分层的用例，非法 tier 过滤被拒 |
+| `test_invalid_tier_is_rejected` | 评估集中非法 tier 值在加载阶段被拒绝 |
+| `test_empty_required_tier_fails_closed` | 必需分层缺失时门禁拒绝放行 |
+| `test_tier_failure_blocks_gate` | 安全对抗级失败直接阻断门禁 |
+| `test_adversarial_repeat_insufficient_blocks` | 安全对抗级复跑不足被阻断，达到 3 次后可放行 |
+| `test_default_policy_requires_all_tiers` | 默认策略要求三层均存在 |
+| `test_report_contains_tier_breakdown` | 报告 JSON 与运行指纹包含分层拆分信息 |
+| `test_incident_expected_tier_mismatch_blocks` | 事故期望分层与实际用例分层不一致时回放门禁拒绝 |
+| `test_webui_rejects_invalid_tier` | WebUI 请求中的非法 tier 被参数校验拒绝 |
 
 ### `test_attribution.py`（7 条）
 

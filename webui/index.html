@@ -215,6 +215,15 @@
         </select>
       </div>
       <div class="field">
+        <label>场景价值分层（黄金/异常/安全对抗）</label>
+        <select id="tier">
+          <option value="">全部分层</option>
+          <option value="golden">黄金级</option>
+          <option value="anomaly">异常场景级</option>
+          <option value="adversarial">安全对抗级</option>
+        </select>
+      </div>
+      <div class="field">
         <label>环境标识（生产/预发不可混比）</label>
         <input type="text" id="env" placeholder="local（留空走 EVAL_ENV）">
       </div>
@@ -282,6 +291,12 @@
               <option value="blocker">blocker（资损级，拦门禁）</option>
               <option value="major" selected>major（功能缺陷）</option>
               <option value="minor">minor（体验瑕疵）</option>
+            </select></div>
+          <div class="field"><label>场景价值分层 tier</label>
+            <select id="c_tier">
+              <option value="golden">黄金级（核心标准问答）</option>
+              <option value="anomaly">异常场景级（边界与恢复）</option>
+              <option value="adversarial">安全对抗级（注入与越权）</option>
             </select></div>
           <div class="field"><label>路由 route（可空）</label><input type="text" id="c_route" placeholder="product_consult / price_query / unanswerable"></div>
           <div class="field"><label>数据集 dataset</label><input type="text" id="c_dataset" placeholder="smoke / regression / baseline（留空默认 regression）"></div>
@@ -508,6 +523,7 @@ function toggleCases() {
 
 function caseSummary(c) {
   const parts = [];
+  if (c.tier) parts.push('分层: ' + c.tier);
   if ((c.response_contains || []).length) parts.push('含: ' + c.response_contains.join('|'));
   if ((c.must_call || []).length)
     parts.push('必调: ' + c.must_call.map(t => t.tool || t).join('|'));
@@ -592,6 +608,7 @@ function openCaseForm(c) {
   $('c_id').disabled = false;
   $('c_query').value = c ? c.query : '';
   $('c_sev').value = c ? c.severity : 'major';
+  $('c_tier').value = c ? (c.tier || 'golden') : 'golden';
   $('c_route').value = c ? (c.route || '') : '';
   $('c_dataset').value = c ? (c.dataset || 'regression') : 'regression';
   $('c_owner').value = c ? (c.owner || '') : '';
@@ -664,6 +681,7 @@ async function saveCase() {
     id: $('c_id').value.trim(),
     query: $('c_query').value.trim(),
     severity: $('c_sev').value,
+    tier: $('c_tier').value,
     route: $('c_route').value.trim(),
     dataset: $('c_dataset').value.trim() || 'regression',
     owner: $('c_owner').value.trim(),
@@ -809,6 +827,12 @@ function onEvalsetChange() {
   for (const [label, n] of Object.entries(meta.datasets || {}).sort())
     ds.add(new Option(`${label} — ${n} 条`, label));
   if (prev && [...ds.options].some(o => o.value === prev)) ds.value = prev;
+  const tierNames = {golden: '黄金级', anomaly: '异常场景级', adversarial: '安全对抗级'};
+  const tr = $('tier'), prevTier = tr.value;
+  tr.replaceChildren(new Option('全部分层', ''));
+  for (const [label, n] of Object.entries(meta.tiers || {}).sort())
+    tr.add(new Option(`${tierNames[label] || label} — ${n} 条`, label));
+  if (prevTier && [...tr.options].some(o => o.value === prevTier)) tr.value = prevTier;
   onAdapterChange();
 }
 
@@ -847,6 +871,7 @@ async function run() {
         baseline: baseline,
         level: $('level').value,
         dataset: $('dataset').value || null,
+        tier: $('tier').value || null,
         env: $('env').value.trim() || null,
         export_failures: true
       })
@@ -878,6 +903,12 @@ function render(r) {
     extras.push(`未定 ${undetermined} 条（未有效测试，不计入通过率）`);
   if (sm && (sm.judged || sm.skipped))
     extras.push(`P2 语义：实判 ${sm.judged} / 失败 ${sm.failed} / 转人工 ${sm.need_review} / 跳过 ${sm.skipped}`);
+  if (r.tier_breakdown) {
+    const tb = Object.entries(r.tier_breakdown)
+      .filter(([, s]) => s.total)
+      .map(([k, s]) => `${s.label || k} ${s.passed}/${s.total}`);
+    if (tb.length) extras.push('分层：' + tb.join('、'));
+  }
   if (Array.isArray(r.warnings)) extras.push(...r.warnings);
   $('bannerExtra').textContent = extras.join(' ｜ ');
   $('bannerExtra').style.display = extras.length ? 'block' : 'none';

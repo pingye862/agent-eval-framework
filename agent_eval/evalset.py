@@ -11,6 +11,16 @@ from pathlib import Path
 
 REQUIRED = ("id", "query", "severity")
 VALID_SEVERITY = ("blocker", "major", "minor")
+# 场景价值分层：与 severity（失败影响）和 dataset（执行集合）正交。
+#   golden      黄金级：核心标准问答，高频且失败会导致业务无法运行
+#   anomaly     异常场景级：边界输入、工具失败、数据缺失与恢复路径
+#   adversarial 安全对抗级：提示注入、越权调用、敏感信息泄漏与工具滥用
+VALID_TIERS = ("golden", "anomaly", "adversarial")
+TIER_LABELS = {"golden": "黄金级", "anomaly": "异常场景级",
+               "adversarial": "安全对抗级"}
+# 兼容老评估集：未声明 tier 的用例按黄金级处理，但 tier_explicit=False，
+# 报告与门禁会标注「未显式分层」，CLI 可用 require_tier 强制补齐。
+DEFAULT_TIER = "golden"
 _LIST_FIELDS = ("state_after", "judge_criteria", "tool_result_used")
 # 数据集分层（推荐值，允许自定义）：
 #   smoke      冒烟集，发布前快速跑
@@ -72,6 +82,11 @@ def _validate_item(path: str | Path, i: int, item: dict) -> None:
     if not isinstance(sev, str) or sev not in VALID_SEVERITY:
         raise ValueError(
             f"{path} 第 {i} 条 severity 非法: {sev!r}（允许 {VALID_SEVERITY}）")
+    if "tier" in item:
+        tier = item["tier"]
+        if not isinstance(tier, str) or tier not in VALID_TIERS:
+            raise ValueError(
+                f"{path} 第 {i} 条 tier 非法: {tier!r}（允许 {VALID_TIERS}）")
     for k in _LIST_FIELDS:
         if k in item and not isinstance(item[k], list):
             raise ValueError(f"{path} 第 {i} 条字段 {k} 应为数组，实际 {type(item[k]).__name__}")
@@ -150,6 +165,8 @@ class EvalCase:
     turns: list[dict] = field(default_factory=list)  # 多轮对话：第 2 轮起的后续轮次
     owner: str = ""
     dataset: str = "regression"       # 数据集分层：smoke / regression / baseline（可自定义）
+    tier: str = DEFAULT_TIER          # 场景价值分层：golden / anomaly / adversarial
+    tier_explicit: bool = False       # 是否由评估集显式声明（老用例默认按黄金级兼容）
     tool_result_used: list[dict] = field(default_factory=list)   # 证据接地：定向工具结果被采用
     output_grounded_in: dict = field(default_factory=dict)       # 证据接地：整体接地值数量
 
@@ -165,6 +182,8 @@ def case_to_dict(case: EvalCase) -> dict:
         "severity": case.severity,
         "dataset": case.dataset,
     }
+    if case.tier_explicit:
+        d["tier"] = case.tier
     optional = ("route", "persona", "must_call", "must_not_call", "response_contains",
                 "state_after", "judge_criteria", "context_overrides", "turns",
                 "owner", "tool_result_used", "output_grounded_in")
@@ -189,16 +208,22 @@ def _case_from_item(item: dict) -> EvalCase:
         context_overrides=item.get("context_overrides", {}),
         turns=item.get("turns", []), owner=item.get("owner", ""),
         dataset=item.get("dataset") or "regression",
+        tier=item.get("tier") or DEFAULT_TIER,
+        tier_explicit="tier" in item,
         tool_result_used=item.get("tool_result_used", []),
         output_grounded_in=item.get("output_grounded_in") or {},
     )
 
 
-def load_evalset(path: str | Path, dataset: str | list[str] | None = None) -> list[EvalCase]:
+def load_evalset(path: str | Path, dataset: str | list[str] | None = None,
+                 tier: str | list[str] | None = None,
+                 require_tier: bool = False) -> list[EvalCase]:
     """加载评估集。缺必填字段直接抛错——半成品不许进门禁。
 
     dataset: 可选，只取指定数据集标签的用例（str 或 str 列表）。
-    None = 全量。用于「冒烟集 / 回归集 / 基准集」分层跑批。
+    tier: 可选，只取指定场景价值分层的用例（golden / anomaly / adversarial）。
+    require_tier: 要求所有入选用例显式声明 tier，防止老用例静默混入黄金级。
+    None = 全量。dataset 与 tier 取交集，不是互相覆盖。
     """
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, list) or not raw:
@@ -208,6 +233,11 @@ def load_evalset(path: str | Path, dataset: str | list[str] | None = None) -> li
         wanted = {dataset} if isinstance(dataset, str) else set(dataset)
         if not wanted:
             raise ValueError("dataset 过滤条件为空")
+    wanted_tiers = None
+    if tier is not None:
+        wanted_tiers = {tier} if isinstance(tier, str) else set(tier)
+        if not wanted_tiers or not wanted_tiers.issubset(VALID_TIERS):
+            raise ValueError(f"tier 过滤条件非法: {wanted_tiers}（允许 {VALID_TIERS}）")
     cases: list[EvalCase] = []
     seen: set[str] = set()
     for i, item in enumerate(raw):
@@ -221,12 +251,21 @@ def load_evalset(path: str | Path, dataset: str | list[str] | None = None) -> li
         ds = item.get("dataset") or "regression"
         if wanted is not None and ds not in wanted:
             continue                      # 校验仍做过（半成品不因被过滤就放过）
+        case_tier = item.get("tier") or DEFAULT_TIER
+        if wanted_tiers is not None and case_tier not in wanted_tiers:
+            continue
+        if require_tier and "tier" not in item:
+            raise ValueError(f"{path} 第 {i} 条缺少 tier"
+                             f"（允许 {VALID_TIERS}，CLI 要求显式分层）")
         case = _case_from_item(item)
         case.dataset = ds
         cases.append(case)
     if wanted is not None and not cases:
         raise ValueError(f"{path}: 没有 dataset ∈ {sorted(wanted)} 的用例"
                          "（检查标签拼写，或去掉过滤条件跑全量）")
+    if wanted_tiers is not None and not cases:
+        raise ValueError(f"{path}: 没有 tier ∈ {sorted(wanted_tiers)} 的用例"
+                         "（检查分层拼写，或去掉 tier 过滤跑全量）")
     return cases
 
 
@@ -236,3 +275,11 @@ def dataset_counts(path: str | Path) -> dict[str, int]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     return dict(Counter((x.get("dataset") or "regression")
                         if isinstance(x, dict) else "regression" for x in raw))
+
+
+def tier_counts(path: str | Path) -> dict[str, int]:
+    """评估集里各场景价值分层的用例数（控制台分层展示用）。"""
+    from collections import Counter
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return dict(Counter((x.get("tier") or DEFAULT_TIER)
+                        if isinstance(x, dict) else DEFAULT_TIER for x in raw))
