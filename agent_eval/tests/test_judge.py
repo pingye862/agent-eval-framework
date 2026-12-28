@@ -382,6 +382,60 @@ def _patched_opener(monkeypatch, fail_times):
     return state
 
 
+def test_openai_compat_client_reuses_opener(monkeypatch):
+    import judge as jmod
+    calls = {"build": 0}
+    real = jmod.urllib.request.build_opener
+
+    def counting(*a):
+        calls["build"] += 1
+        return real(*a)
+
+    monkeypatch.setattr(jmod.urllib.request, "build_opener", counting)
+    OpenAICompatClient("https://x/v1/chat/completions", "k", "m", backoff_base=0)
+    assert calls["build"] == 1
+
+
+def test_openai_compat_client_does_not_retry_4xx(monkeypatch):
+    """401/400 等配置错误立即失败，不浪费重试与退避时间。"""
+    import urllib.error
+    import judge as jmod
+    state = {"n": 0}
+
+    class Opener:
+        def open(self, req, timeout=None):
+            state["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(jmod.urllib.request, "build_opener", lambda *a: Opener())
+    c = OpenAICompatClient("https://x/v1/chat/completions", "bad", "m",
+                           retries=2, backoff_base=0)
+    with pytest.raises(JudgeError, match="不重试"):
+        c.chat("s", "u")
+    assert state["n"] == 1
+
+
+def test_openai_compat_client_retries_5xx_with_backoff(monkeypatch):
+    """5xx 有限重试且按指数退避，成功后不降级。"""
+    import urllib.error
+    import judge as jmod
+    state = {"n": 0, "sleeps": []}
+
+    class Opener:
+        def open(self, req, timeout=None):
+            state["n"] += 1
+            if state["n"] <= 2:
+                raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, None)
+            return _FakeResp()
+
+    monkeypatch.setattr(jmod.urllib.request, "build_opener", lambda *a: Opener())
+    monkeypatch.setattr(jmod.time, "sleep", lambda s: state["sleeps"].append(s))
+    c = OpenAICompatClient("https://x/v1/chat/completions", "k", "m",
+                           retries=2, backoff_base=0.25)
+    assert json.loads(c.chat("s", "u"))["verdict"] == "pass"
+    assert state["n"] == 3 and state["sleeps"] == [0.25, 0.5]
+
+
 def test_judge_retry_then_succeeds(monkeypatch):
     state = _patched_opener(monkeypatch, fail_times=2)
     c = OpenAICompatClient("https://x/v1/chat/completions", "k", "m", retries=2)

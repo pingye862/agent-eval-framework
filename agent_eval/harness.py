@@ -562,7 +562,7 @@ class CaseOutcome:
         return "undetermined" if self.undetermined else "passed"
 
     def failed_details(self) -> list[str]:
-        details = [f"[{a.kind}] {a.detail}" for a in self.assertions if not a.ok]
+        details = [f"[{a.kind}] {a.detail}" for a in self.assertions if a.result_status() == "failed"]
         if self.state_unstable:
             details.append(f"[flaky/state_unstable] 复跑 {self.total_runs} 次判定状态不稳定")
         elif self.flaky:
@@ -899,13 +899,19 @@ class BatchRunner:
         #   系统层（状态/知识/召回）是上游，修好它，下游轨迹错往往跟着消失。
         first_error, attribution = None, None
         if not passed:
-            failed_layers = {r.layer for r in results if not r.ok}
+            failed_layers = {r.layer for r in results if r.result_status() == "failed"}
             if failed_layers:
                 attribution = single_attribution(
                     {layer: True for layer in failed_layers}).value
             steps = [
-                TraceStep(step_id=f"{i}_{r.kind}", method="rule_check",
-                          target=r.kind, ok=r.ok, detail=r.detail, layer=r.layer)
+                TraceStep(
+                    step_id=f"{i}_{r.kind}", method="rule_check",
+                    target=r.kind,
+                    ok=(False if r.result_status() == "failed"
+                        else None if r.result_status() in ("skipped", "need_review")
+                        else True),
+                    detail=r.detail, layer=r.layer,
+                )
                 for i, r in enumerate(results)
             ]
             first_error = FirstErrorFinder(steps).find()
@@ -971,8 +977,11 @@ class BatchRunner:
         outcomes = [self.run_case(case, context, level=level) for _ in range(repeat)]
         pass_runs = sum(1 for o in outcomes if o.passed)
         statuses = {o.case_status for o in outcomes}
-        state_unstable = (len(statuses) > 1
-                          or any(o.review_required or o.unverified for o in outcomes))
+        unverified_sigs = {
+            tuple(sorted((a.kind, a.result_status()) for a in o.unverified))
+            for o in outcomes
+        }
+        state_unstable = len(statuses) > 1 or len(unverified_sigs) > 1
         # 优先保留失败轨迹；否则保留带不确定信号的轨迹；最后才用首次轨迹。
         base = (next((o for o in outcomes if o.case_status == "failed"), None)
                 or next((o for o in outcomes if o.review_required
@@ -1433,17 +1442,21 @@ def promote_failures(failures_path: str | Path, evalset_path: str | Path,
         existing.append(c)
         added += 1
 
-    # 整集校验：先写临时文件走 load_evalset，通过才落最终文件
-    tmp = target.with_suffix(".json.promote.tmp")
+    # 整集校验：写唯一临时文件走 load_evalset，通过后 os.replace 原子落盘
+    import tempfile
     out = Path(out_path) if out_path else (
         target if overwrite else target.with_name(target.stem + ".promoted.json"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    tmp = Path(tmp_name)
     try:
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(existing, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         load_evalset(tmp)                 # 半成品 / 重复 id / 非法断言直接抛错
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(existing, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
+        os.replace(tmp, out)
     finally:
         if tmp.exists():
             tmp.unlink()

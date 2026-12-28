@@ -227,6 +227,14 @@
         <label>环境标识（生产/预发不可混比）</label>
         <input type="text" id="env" placeholder="local（留空走 EVAL_ENV）">
       </div>
+      <div class="field">
+        <label>复跑次数（pass^k）</label>
+        <select id="repeat">
+          <option value="1">1 次（快速冒烟）</option>
+          <option value="3" selected>3 次（默认）</option>
+          <option value="5">5 次（稳定性验收）</option>
+        </select>
+      </div>
       <label class="toggle" id="fixedWrap" style="display:none">
         <input type="checkbox" id="fixed"> 修复缺陷后跑（红→绿演示）
       </label>
@@ -260,6 +268,11 @@
         <div class="field" id="f_final"><label>回答字段点路径（逗号分隔=兜底顺序）</label><input type="text" id="p_final" placeholder="data.answer, result.summary"></div>
         <div class="field" id="f_tools"><label>工具轨迹点路径（数组，可空）</label><input type="text" id="p_tools" placeholder="data.tool_calls"></div>
         <div class="field" id="f_versions"><label>版本四要素映射 JSON（可空）</label><input type="text" id="p_versions" placeholder='{"model": "data.model"}'></div>
+        <div class="field" id="f_tool_result"><label>工具返回值字段名（默认 result）</label><input type="text" id="p_tool_result" placeholder="result"></div>
+        <div class="field" id="f_tool_ok"><label>工具成功字段名（默认 ok）</label><input type="text" id="p_tool_ok" placeholder="ok"></div>
+        <div class="field" id="f_retrieved"><label>召回片段点路径（可空）</label><input type="text" id="p_retrieved" placeholder="data.retrieved"></div>
+        <div class="field" id="f_latency"><label>耗时点路径（可空，缺省自动实测）</label><input type="text" id="p_latency" placeholder="data.latency_ms"></div>
+        <div class="field" id="f_token"><label>Token 映射 JSON 或点路径（可空）</label><input type="text" id="p_token" placeholder='{"prompt": "data.usage.prompt", "total": "data.usage.total"}'></div>
         <div class="field" id="f_file" style="display:none"><label>适配器 .py 路径（限 webui/adapters/ 目录）</label><input type="text" id="p_file" placeholder="webui/adapters/adapter.py"></div>
         <div class="field" id="f_class" style="display:none"><label>类名（AgentAdapter 子类）</label><input type="text" id="p_class" placeholder="MyAdapter"></div>
       </div>
@@ -746,6 +759,7 @@ async function addProject() {
   try {
     if (p.adapter_type === 'http') {
       const j = (id) => { const v = $(id).value.trim(); return v ? JSON.parse(v) : {}; };
+      const jOrPath = (id) => { const v = $(id).value.trim(); return v.startsWith('{') ? JSON.parse(v) : v; };
       p.http = {
         url: $('p_url').value.trim(),
         health_url: $('p_health').value.trim(),
@@ -755,6 +769,11 @@ async function addProject() {
           final_output: $('p_final').value.split(',').map(s => s.trim()).filter(Boolean),
           tool_calls: $('p_tools').value.trim(),
           versions: j('p_versions'),
+          tool_result: $('p_tool_result').value.trim(),
+          tool_ok: $('p_tool_ok').value.trim(),
+          retrieved: $('p_retrieved').value.trim(),
+          latency_ms: $('p_latency').value.trim(),
+          token_usage: jOrPath('p_token'),
         }
       };
     } else {
@@ -873,6 +892,7 @@ async function run() {
         dataset: $('dataset').value || null,
         tier: $('tier').value || null,
         env: $('env').value.trim() || null,
+        repeat: Number($('repeat').value),
         export_failures: true
       })
     });

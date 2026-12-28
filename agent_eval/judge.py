@@ -30,6 +30,8 @@ import hashlib
 import json
 import os
 import random
+import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
@@ -209,13 +211,16 @@ class OpenAICompatClient:
 
     def __init__(self, base_url: str, api_key: str, model: str,
                  timeout: int = 60, temperature: float = 0.0,
-                 retries: int = 2) -> None:
+                 retries: int = 2, backoff_base: float = 0.25) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.temperature = temperature
         self.retries = retries     # 一次网络抖动不该让整批语义断言全部跳过、门禁误放行
+        self.backoff_base = backoff_base
+        # 直连 opener 复用：评测机常见系统代理只放行白名单域，绕开防 502
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def chat(self, system: str, user: str) -> str:
         body = json.dumps({
@@ -230,16 +235,22 @@ class OpenAICompatClient:
             self.base_url, data=body,
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self.api_key}"})
-        # 直连 opener：评测机常见系统代理只放行白名单域，绕开防 502
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         last: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
-                with opener.open(req, timeout=self.timeout) as resp:
+                with self._opener.open(req, timeout=self.timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 break
-            except Exception as e:  # 网络 / HTTP 错误按次数重试，最终失败再降级
+            except urllib.error.HTTPError as e:
+                # 4xx（除 429）多为密钥 / 参数错误，重试只会放大账单与延迟
+                if 400 <= e.code < 500 and e.code != 429:
+                    raise JudgeError(
+                        f"LLM 请求被拒绝（HTTP {e.code}，不重试）: {e.reason}") from e
                 last = e
+            except Exception as e:  # noqa: BLE001  429 / 5xx / 网络抖动按次数退避重试
+                last = e
+            if attempt < self.retries and self.backoff_base > 0:
+                time.sleep(min(self.backoff_base * (2 ** attempt), 2.0))
         else:
             raise JudgeError(f"LLM 调用失败（重试 {self.retries} 次）: {last}") from last
         try:

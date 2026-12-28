@@ -119,6 +119,96 @@ def test_generic_http_adapter_failure_becomes_agent_error():
     assert run.error and "HTTP 调用失败" in run.error
 
 
+def _fake_urlopen(payload):
+    class Resp:
+        def __init__(self, data):
+            self._data = json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    return lambda req, timeout=None: Resp(payload)
+
+
+def test_generic_http_adapter_maps_evidence_and_perf(monkeypatch):
+    """HTTP 接入必须把工具返回值/成功态/召回/耗时/Token 映射进 AgentRun，
+    否则 grounding 断言与 --compare 性能对比全部为空。"""
+    payload = {"data": {
+        "answer": "已查询到余额 100 元",
+        "tool_calls": [
+            {"name": "query_balance", "args": {"uid": 1},
+             "result": {"balance": 100}, "ok": True},
+            {"name": "send_notify", "args": {}, "result": None, "ok": False},
+        ],
+        "retrieved": ["doc-1", "doc-2"],
+        "latency_ms": 123.5,
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+        "model": "demo-v1",
+    }}
+    monkeypatch.setattr(server.urllib.request, "urlopen", _fake_urlopen(payload))
+    cfg = {"url": "http://127.0.0.1:9/x", "response_mapping": {
+        "final_output": "data.answer",
+        "tool_calls": "data.tool_calls",
+        "versions": {"model": "data.model"},
+        "retrieved": "data.retrieved",
+        "latency_ms": "data.latency_ms",
+        "token_usage": {"prompt": "data.usage.prompt_tokens",
+                        "completion": "data.usage.completion_tokens",
+                        "total": "data.usage.total_tokens"},
+    }}
+    run = server.GenericHttpAdapter(cfg).run("q", {})
+    assert run.final_output == "已查询到余额 100 元"
+    assert len(run.tool_calls) == 2
+    assert run.tool_calls[0].result == {"balance": 100}
+    assert run.tool_calls[0].ok is True
+    assert run.tool_calls[1].ok is False
+    assert run.retrieved == ["doc-1", "doc-2"]
+    assert run.latency_ms == 123.5
+    assert run.token_usage == {"prompt": 11, "completion": 7, "total": 18}
+    assert run.versions["model"] == "demo-v1"
+
+
+def test_generic_http_adapter_aligned_lists_and_latency_fallback(monkeypatch):
+    """响应级 tool_results / tool_oks 按位置补齐；未上报耗时用客户端实测兜底。"""
+    payload = {"answer": "ok", "calls": [{"name": "t1"}],
+               "results": ["R1"], "oks": [False], "usage": {"total": 5}}
+    monkeypatch.setattr(server.urllib.request, "urlopen", _fake_urlopen(payload))
+    cfg = {"url": "http://127.0.0.1:9/x", "response_mapping": {
+        "final_output": "answer", "tool_calls": "calls",
+        "tool_results": "results", "tool_oks": "oks",
+        "token_usage": "usage",
+    }}
+    run = server.GenericHttpAdapter(cfg).run("q", {})
+    assert run.tool_calls[0].result == "R1" and run.tool_calls[0].ok is False
+    assert run.latency_ms is not None and run.latency_ms >= 0
+    assert run.token_usage == {"total": 5}
+
+
+def test_parse_run_body_repeat_default_and_validation():
+    base = {"evalset": "demo", "adapter": "demo"}
+    assert server.parse_run_body(base)["repeat"] == 3
+    assert server.parse_run_body({**base, "repeat": 1})["repeat"] == 1
+    for bad in (0, 11, True, "3", 1.5):
+        with pytest.raises(ValueError, match="repeat"):
+            server.parse_run_body({**base, "repeat": bad})
+
+
+def test_endpoint_run_honors_repeat(live_server, tmp_path, monkeypatch):
+    httpd, token = live_server
+    _redirect_runtime(monkeypatch, tmp_path)
+    status, _, payload, _ = _http(
+        httpd, "POST", "/api/run", token=token,
+        body={"evalset": "demo", "adapter": "demo", "repeat": 1})
+    assert status == 200 and payload["fingerprint"]["repeat"] == 1
+    assert payload["cases"] and all(c["total_runs"] == 1 for c in payload["cases"])
+
+
 def test_build_custom_adapter_rejects_empty_file():
     with pytest.raises(ValueError, match=r"\.py"):
         server.build_custom_adapter({"adapter_type": "python", "python": {"file": ""}})

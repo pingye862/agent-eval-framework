@@ -162,7 +162,7 @@ def replay_incidents(path: str | Path, runner, level: str | None = None,
         outcome = by_case[incident.case.case_id]
         effective = outcome.effective
         layers = {a.layer.value for a in effective}
-        kinds = {a.kind for a in outcome.declared}
+        kinds = {a.kind for a in effective}
         checked = layers | kinds
         expected_layer_ok = (
             not incident.expected_layer

@@ -277,6 +277,36 @@ def get_path(obj, path: str):
     return cur
 
 
+def _as_bool(value, default: bool = True) -> bool:
+    """把 HTTP 响应里的 ok 字段收敛成 bool；未上报时保留默认值。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("false", "0", "no", "off"):
+            return False
+        if low in ("true", "1", "yes", "on"):
+            return True
+    return default
+
+
+def _as_number(value):
+    """把耗时 / token 数收敛成有限浮点数；非法值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, str)):
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            return None
+        return n if math.isfinite(n) else None
+    return None
+
+
 def load_projects() -> list[dict]:
     try:
         data = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
@@ -477,6 +507,9 @@ class GenericHttpAdapter(AgentAdapter):
 
     配置（projects.json 里项目的 http 字段）：url / method / headers /
     body_template / context_field / health_url / timeout / response_mapping。
+    response_mapping 支持 final_output / tool_calls / versions /
+    tool_result / tool_ok / tool_results / tool_oks / retrieved /
+    latency_ms / token_usage。
     url 与 health_url 在构造时即过 validate_http_target 白名单。
     """
 
@@ -497,11 +530,22 @@ class GenericHttpAdapter(AgentAdapter):
                            if cfg.get("health_url") else "")
         self.timeout = int(cfg.get("timeout", 620))
         m = cfg.get("response_mapping") or {}
+        if not isinstance(m, dict):
+            raise ValueError("http.response_mapping 应为 JSON 对象")
         self.m_final = m.get("final_output") or []
         if isinstance(self.m_final, str):
             self.m_final = [self.m_final]
         self.m_tools = m.get("tool_calls") or ""
         self.m_versions = m.get("versions") or {}
+        # 证据与性能映射：工具级默认从 tool_calls 元素读 result / ok，
+        # 也支持响应级路径 tool_results / tool_oks 按位置对齐补齐。
+        self.m_tool_result = m.get("tool_result") or "result"
+        self.m_tool_ok = m.get("tool_ok") or "ok"
+        self.m_tool_results = m.get("tool_results") or ""
+        self.m_tool_oks = m.get("tool_oks") or ""
+        self.m_retrieved = m.get("retrieved") or ""
+        self.m_latency_ms = m.get("latency_ms") or ""
+        self.m_token_usage = m.get("token_usage") or {}
         self._seq = 0
 
     def health(self) -> bool:
@@ -513,6 +557,38 @@ class GenericHttpAdapter(AgentAdapter):
         except Exception:                                 # noqa: BLE001
             return False
 
+    @staticmethod
+    def _item_field(item: dict, spec: str):
+        return get_path(item, spec) if "." in str(spec) else item.get(spec)
+
+    @staticmethod
+    def _sequence(value):
+        if value is None:
+            return []
+        return list(value) if isinstance(value, (list, tuple)) else [value]
+
+    def _retrieved(self, out) -> list[str]:
+        if not self.m_retrieved:
+            return []
+        v = get_path(out, self.m_retrieved)
+        if v is None:
+            return []
+        return [str(x) for x in v if x is not None] if isinstance(v, (list, tuple)) else [str(v)]
+
+    def _token_usage(self, out) -> dict:
+        spec = self.m_token_usage
+        raw = get_path(out, spec) if isinstance(spec, str) else spec
+        if not isinstance(raw, dict):
+            return {}
+        usage = {}
+        for k, v in raw.items():
+            if k not in ("prompt", "completion", "total"):
+                continue
+            n = _as_number(get_path(out, v) if isinstance(v, str) else v)
+            if n is not None:
+                usage[k] = int(n) if n.is_integer() else n
+        return usage
+
     def run(self, query: str, context: dict) -> AgentRun:
         self._seq += 1
         session = f"ui-eval-{int(time.time())}-{self._seq}"
@@ -523,13 +599,17 @@ class GenericHttpAdapter(AgentAdapter):
             body[k] = v
         if self.context_field:
             body[self.context_field] = context
+        t0 = time.perf_counter()
         try:
             req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"),
                                          headers=self.headers, method=self.method)
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 out = json.loads(resp.read().decode("utf-8"))
         except Exception as e:                            # noqa: BLE001
-            return AgentRun(query=query, final_output="", error=f"HTTP 调用失败: {e}")
+            return AgentRun(query=query, final_output="",
+                            latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            error=f"HTTP 调用失败: {e}")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         final = None
         for p in self.m_final:
@@ -539,19 +619,41 @@ class GenericHttpAdapter(AgentAdapter):
                 break
         tools = []
         if self.m_tools:
-            for item in (get_path(out, self.m_tools) or []):
+            tool_results = (self._sequence(get_path(out, self.m_tool_results))
+                            if self.m_tool_results else [])
+            tool_oks = (self._sequence(get_path(out, self.m_tool_oks))
+                        if self.m_tool_oks else [])
+            for idx, item in enumerate(self._sequence(get_path(out, self.m_tools))):
+                res = tool_results[idx] if idx < len(tool_results) else None
+                ok_val = tool_oks[idx] if idx < len(tool_oks) else None
                 if isinstance(item, dict):
                     args = item.get("args") if isinstance(item.get("args"), dict) else {}
-                    tools.append(ToolCallRecord(str(item.get("name", "unknown")), args))
+                    own_res = self._item_field(item, self.m_tool_result)
+                    if own_res is not None:
+                        res = own_res
+                    own_ok = self._item_field(item, self.m_tool_ok)
+                    if own_ok is not None:
+                        ok_val = own_ok
+                    tools.append(ToolCallRecord(
+                        str(item.get("name", "unknown")), args,
+                        result=res, ok=_as_bool(ok_val, True)))
                 elif isinstance(item, str):
-                    tools.append(ToolCallRecord(item, {}))
+                    tools.append(ToolCallRecord(item, {}, result=res,
+                                                ok=_as_bool(ok_val, True)))
         versions = {k: str(get_path(out, p) or "") for k, p in self.m_versions.items()}
+        latency_ms = (_as_number(get_path(out, self.m_latency_ms))
+                      if self.m_latency_ms else None)
+        if latency_ms is None:
+            latency_ms = elapsed_ms   # 未上报时以客户端端到端耗时兜底
         return AgentRun(
             query=query,
             final_output=str(final if final is not None else ""),
             tool_calls=tools,
+            retrieved=self._retrieved(out),
             state={"response": out},
             versions=versions,
+            latency_ms=latency_ms,
+            token_usage=self._token_usage(out),
         )
 
 
@@ -672,6 +774,10 @@ def parse_run_body(body: dict) -> dict:
     level = str(body.get("level") or "L0").upper()
     if level not in ("L0", "L1", "L2"):
         raise ValueError("level 只能是 L0 / L1 / L2")
+    repeat = body.get("repeat", 3)
+    if isinstance(repeat, bool) or not isinstance(repeat, int) \
+            or not (1 <= repeat <= 10):
+        raise ValueError("repeat 应为 1~10 的整数")
 
     force_uncalibrated = bool(body.get("force_uncalibrated", False))
     no_strict_review = bool(body.get("no_strict_review", False)
@@ -715,7 +821,8 @@ def parse_run_body(body: dict) -> dict:
     return {
         "evalset_id": evalset_id, "adapter_kind": adapter_kind,
         "fixed": bool(body.get("fixed", False)), "baseline": baseline,
-        "level": level, "force_uncalibrated": force_uncalibrated,
+        "level": level, "repeat": repeat,
+        "force_uncalibrated": force_uncalibrated,
         "dataset": dataset, "tier": tier, "env": env,
         "export_failures": export_failures_flag,
         "review_feedback": review_feedback, "review_history": review_history,
@@ -1121,9 +1228,9 @@ class Handler(BaseHTTPRequestHandler):
             if judge is None:
                 judge_note = "未配置 EVAL_MODEL_*，P2 语义判分全部跳过（P1 照常跑）"
             elif params["force_uncalibrated"]:
-                # 能走到这里说明 EVAL_ENV 是 local/demo，服务端策略已放行。
+                # 本地演示模式下 mark_calibrated() 仍拒绝赋予校准凭证，P2 语义断言保持跳过。
                 judge.mark_calibrated()
-                judge_note = "⚠ 未校准 judge 已被手动放行（仅本地演示，生产禁止）"
+                judge_note = "未校准 judge 无金标报告，拒绝上岗；P2 语义断言仍将跳过（force_uncalibrated 不绕过校准门禁）"
             else:
                 judge_note = "judge 未通过金标校准，语义断言跳过并在报告标注"
 
@@ -1136,7 +1243,7 @@ class Handler(BaseHTTPRequestHandler):
                                  tier=params["tier"], require_tier=True)
             report = BatchRunner(adapter, judge=judge).run_all(
                 cases, level=level, dataset=params["dataset"], env=params["env"],
-                repeat=3)
+                repeat=params["repeat"])
             report.tier_policy = default_tier_policy(params["tier"])
             report.review_feedback = validate_feedback_against_report(
                 params["review_feedback"], report)
@@ -1194,7 +1301,7 @@ class Handler(BaseHTTPRequestHandler):
             if ids is not None and not isinstance(ids, list):
                 raise ValueError("ids 应为数组")
             overwrite = bool(body.get("overwrite", False))
-            # harness.promote_failures 内部用固定 .json.promote.tmp，锁住同进程并发。
+            # promote_failures 内部已用唯一临时文件 + os.replace；此处加锁保进程内顺序。
             with _FILE_LOCK:
                 out, added = promote_failures(str(src), str(path), ids=ids,
                                               overwrite=overwrite)
